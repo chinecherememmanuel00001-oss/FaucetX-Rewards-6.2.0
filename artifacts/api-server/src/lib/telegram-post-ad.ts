@@ -4,7 +4,9 @@ import {
   sendTelegramPhoto,
 } from "./telegram-bot.js";
 import { getAdminClient } from "./supabaseAdmin.js";
-import { showTelegramEarningMenu } from "./telegram-task-bot.js";
+import { showTelegramEarningMenu, showTelegramHome } from "./telegram-task-bot.js";
+import { telegramBotAdminState } from "./telegram-bot-admin-mode.js";
+import { telegramPostAdNoTaskResponse } from "./telegram-post-ad-format.js";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -24,7 +26,11 @@ type PostAdCampaign = {
   post_image_url: string | null;
   reward_fcx: number;
   reward_usd: number | null;
+  user_reward_usd?: number | null;
+  advertiser_cost_per_view_usd?: number | null;
+  platform_charge_per_view_usd?: number | null;
   view_seconds: number;
+  admin_test?: boolean;
 };
 
 const REASONS = [
@@ -39,7 +45,7 @@ const REPORT_REASON_BY_CALLBACK_CODE = Object.fromEntries(
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const POST_AD_CALLBACK =
-  /^pa:(start|view|skip|claim|report|reason|again):([0-9a-f-]{36}|earning):([0-9a-z]{1,7})(?::([bmio]))?$/i;
+  /^pa:(start|view|skip|claim|report|reason|again):([0-9a-f-]{36}|earning|home):([0-9a-z]{1,7})(?::([bmio]))?$/i;
 
 function record(value: unknown): JsonRecord | null {
   if (typeof value === "string") {
@@ -70,6 +76,9 @@ function validCampaign(value: unknown): PostAdCampaign | null {
     (campaign.reward_usd !== null &&
       (typeof campaign.reward_usd !== "number" ||
         !Number.isFinite(campaign.reward_usd))) ||
+    (campaign.user_reward_usd != null &&
+      (typeof campaign.user_reward_usd !== "number" ||
+        !Number.isFinite(campaign.user_reward_usd))) ||
     (campaign.post_image_url !== null &&
       typeof campaign.post_image_url !== "string")
   ) return null;
@@ -147,9 +156,25 @@ export function telegramPostAdCampaignCardText(campaign: PostAdCampaign): string
   const shortened = description.length > 420
     ? `${description.slice(0, 420)}…`
     : description;
-  const usd = campaign.reward_usd !== null && campaign.reward_usd > 0
-    ? ` (≈ $${campaign.reward_usd.toFixed(4)} USD)`
+  const rewardUsd = campaign.user_reward_usd ?? campaign.reward_usd;
+  const usd = rewardUsd !== null && rewardUsd !== undefined && rewardUsd > 0
+    ? ` (≈ $${rewardUsd.toFixed(4)} USD)`
     : "";
+  if (campaign.admin_test) {
+    return [
+      "🧪 <b>ADMIN TEST · NO REWARD</b>",
+      "",
+      `📣 <b>${escapeHtml(campaign.title)}</b>`,
+      shortened ? escapeHtml(shortened) : "",
+      "",
+      `⏱️ <b>Test viewing duration:</b> ${campaign.view_seconds} seconds`,
+      "",
+      "1. Press 👁 View Post to open the test post.",
+      "2. View it for the required duration.",
+      "3. Press ✅ Viewed to record isolated test completion.",
+      "No FCX, advertiser funds, or live campaign statistics are affected.",
+    ].filter(Boolean).join("\n");
+  }
   return [
     "⚠️ <b>Disclaimer:</b> This is a third-party advertisement. FaucetX Rewards is not responsible for interactions with third-party content.",
     "",
@@ -167,9 +192,21 @@ export function telegramPostAdCampaignCardText(campaign: PostAdCampaign): string
 }
 
 export function telegramPostAdPhotoCaption(campaign: PostAdCampaign): string {
-  const usd = campaign.reward_usd !== null && campaign.reward_usd > 0
-    ? ` (≈ $${campaign.reward_usd.toFixed(4)} USD)`
+  const rewardUsd = campaign.user_reward_usd ?? campaign.reward_usd;
+  const usd = rewardUsd !== null && rewardUsd !== undefined && rewardUsd > 0
+    ? ` (≈ $${rewardUsd.toFixed(4)} USD)`
     : "";
+  if (campaign.admin_test) {
+    return [
+      "🧪 <b>ADMIN TEST · NO REWARD</b>",
+      "",
+      `📣 <b>${escapeHtml(campaign.title)}</b>`,
+      `⏱️ Test viewing duration: ${campaign.view_seconds} seconds`,
+      "",
+      "Press 👁 View Post, view it for the required time, then press ✅ Viewed.",
+      "No FCX, advertiser funds, or live campaign statistics are affected.",
+    ].join("\n");
+  }
   return [
     "⚠️ <b>Third-party advertisement.</b> FaucetX Rewards is not responsible for third-party content.",
     "",
@@ -187,10 +224,30 @@ async function rpc(
   args: Record<string, unknown>,
 ): Promise<JsonRecord> {
   const { data, error } = await admin.rpc(name, args);
-  if (error) throw new Error(`Telegram Post Ad request failed (${error.code ?? "database"}).`);
+  if (error) {
+    console.error("Telegram Post Ad RPC failed", {
+      rpc: name,
+      database_error_code: error.code ?? "unknown",
+    });
+    throw new Error(`Telegram Post Ad request failed (${error.code ?? "database"}).`);
+  }
   const result = record(data);
   if (!result) throw new Error("Telegram Post Ad service returned invalid data.");
   return result;
+}
+
+async function telegramProfileId(
+  admin: SupabaseClient,
+  telegramUserId: number,
+): Promise<string | null> {
+  const { data, error } = await admin
+    .from("profiles")
+    .select("id")
+    .eq("telegram_id", telegramUserId)
+    .eq("is_banned", false)
+    .maybeSingle();
+  if (error) throw new Error("Unable to load the primary administrator profile.");
+  return typeof data?.id === "string" ? data.id : null;
 }
 
 async function sendCampaign(
@@ -236,22 +293,16 @@ async function showNext(chatId: number, result: JsonRecord, notice?: string): Pr
     throw new Error(typeof result.error === "string" ? result.error : "Post Ad browsing is unavailable.");
   }
   if (result.no_posts === true) {
+    const response = telegramPostAdNoTaskResponse(
+      result.browse_id,
+      result.version,
+      result.admin_test === true,
+      notice,
+    );
     await sendTelegramMessage(
       chatId,
-      `${notice ? `${escapeHtml(notice)}\n\n` : ""}No sponsored posts are available right now.`,
-      {
-        replyMarkup: inline([
-          [{
-            text: "🔄 Try Again",
-            callback_data: telegramPostAdCallbackData(
-              "again",
-              result.browse_id,
-              result.version,
-            ),
-          }],
-          [{ text: "💸 Back to Start Earning", callback_data: "pa:again:earning:0" }],
-        ]),
-      },
+      response.text,
+      { replyMarkup: response.replyMarkup },
     );
     return;
   }
@@ -264,6 +315,23 @@ export async function startTelegramPostAdBrowse(
   chatId: number,
   admin: SupabaseClient = getAdminClient(),
 ): Promise<void> {
+  const adminState = await telegramBotAdminState(telegramUserId, admin);
+  if (adminState.testModeEnabled) {
+    const profileId = await telegramProfileId(admin, telegramUserId);
+    if (!profileId) {
+      await sendTelegramMessage(
+        chatId,
+        "Link an active FaucetX account to browse isolated test posts.",
+      );
+      return;
+    }
+    const result = await rpc(admin, "telegram_admin_test_post_start_for_bot", {
+      p_profile_id: profileId,
+      p_telegram_user_id: telegramUserId,
+    });
+    await showNext(chatId, result);
+    return;
+  }
   const result = await rpc(admin, "telegram_post_ad_start", {
     p_telegram_user_id: telegramUserId,
   });
@@ -279,9 +347,9 @@ export async function startTelegramPostAdBrowse(
 
 export function telegramPostAdEntryAction(
   messageText: string,
-): "browse" | "advertiser_setup" | null {
+): "browse" | "wizard" | null {
   if (messageText.trim() === "📃 View Post") return "browse";
-  if (messageText.trim() === "📄 New Post Ad") return "advertiser_setup";
+  if (messageText.trim() === "📄 New Post Ad") return "wizard";
   return null;
 }
 
@@ -303,6 +371,10 @@ export async function handleTelegramPostAdCallback(
     await showTelegramEarningMenu(query.from.id);
     return true;
   }
+  if (action === "again" && browseId === "home") {
+    await showTelegramHome(query.from.id);
+    return true;
+  }
   if (!browseId || !UUID.test(browseId) || !versionText) {
     await sendTelegramMessage(query.from.id, "This Post Ad button is invalid or expired.");
     return true;
@@ -311,6 +383,136 @@ export async function handleTelegramPostAdCallback(
   if (!Number.isSafeInteger(version) || version < 0) {
     await sendTelegramMessage(query.from.id, "This Post Ad button is invalid or expired.");
     return true;
+  }
+
+  const testModeEnabled = (await telegramBotAdminState(query.from.id, admin))
+    .testModeEnabled;
+  const testProfileId = testModeEnabled
+    ? await telegramProfileId(admin, query.from.id)
+    : null;
+  if (testModeEnabled && !testProfileId) {
+    await sendTelegramMessage(
+      query.from.id,
+      "Link an active FaucetX account to use isolated test posts.",
+    );
+    return true;
+  }
+  if (testModeEnabled && testProfileId) {
+    if (action === "report" || action === "reason") {
+      await sendTelegramMessage(
+        query.from.id,
+        "Reporting is disabled for isolated test posts. Use ⏭️ Skip to continue.",
+      );
+      return true;
+    }
+    if (action === "view") {
+      const result = await rpc(admin, "telegram_admin_test_post_open_for_bot", {
+        p_profile_id: testProfileId,
+        p_telegram_user_id: query.from.id,
+        p_browse_id: browseId,
+        p_version: version,
+      });
+      if (result.success !== true) {
+        await sendTelegramMessage(
+          query.from.id,
+          typeof result.error === "string"
+            ? escapeHtml(result.error)
+            : "This test post is no longer available.",
+        );
+        return true;
+      }
+      const postUrl = typeof result.original_post_url === "string"
+        ? safeHttpsUrl(result.original_post_url)
+        : null;
+      const viewSeconds = Number(result.view_seconds);
+      if (
+        !postUrl ||
+        typeof result.version !== "number" ||
+        typeof result.session_id !== "string" ||
+        !Number.isSafeInteger(viewSeconds) ||
+        viewSeconds < 1
+      ) {
+        throw new Error("Telegram test Post Ad service returned invalid view data.");
+      }
+      const openedKeyboard = inline([
+        [{ text: "🔗 Open Test Post", url: postUrl }],
+        [{
+          text: "✅ Viewed",
+          callback_data: telegramPostAdCallbackData(
+            "claim",
+            browseId,
+            result.version,
+          ),
+        }],
+        [{
+          text: "⏭️ Skip",
+          callback_data: telegramPostAdCallbackData(
+            "skip",
+            browseId,
+            result.version,
+          ),
+        }],
+      ]);
+      const image = typeof result.post_image_url === "string"
+        ? safeHttpsUrl(result.post_image_url)
+        : null;
+      const timerText =
+        `🧪 Admin test: the server timer has started. Open the post and view it for at least <b>${viewSeconds} seconds</b>, then press ✅ Viewed.\n\nNo FCX reward or live campaign settlement will occur.`;
+      if (
+        image &&
+        await sendTelegramPhoto(query.from.id, image, timerText, openedKeyboard)
+      ) {
+        return true;
+      }
+      await sendTelegramMessage(query.from.id, timerText, {
+        replyMarkup: openedKeyboard,
+      });
+      return true;
+    }
+    if (action === "skip" || action === "again") {
+      const result = await rpc(
+        admin,
+        action === "skip"
+          ? "telegram_admin_test_post_skip_for_bot"
+          : "telegram_admin_test_post_next_for_bot",
+        {
+          p_profile_id: testProfileId,
+          p_telegram_user_id: query.from.id,
+          p_browse_id: browseId,
+          p_version: version,
+        },
+      );
+      await showNext(
+        query.from.id,
+        result,
+        action === "skip" ? "Test post skipped. No reward was issued." : undefined,
+      );
+      return true;
+    }
+    if (action === "claim") {
+      const result = await rpc(admin, "telegram_admin_test_post_claim_for_bot", {
+        p_profile_id: testProfileId,
+        p_telegram_user_id: query.from.id,
+        p_browse_id: browseId,
+        p_version: version,
+      });
+      if (result.success !== true || result.rewarded !== false) {
+        await sendTelegramMessage(
+          query.from.id,
+          typeof result.error === "string"
+            ? escapeHtml(result.error)
+            : "This test post could not be completed.",
+        );
+        return true;
+      }
+      await sendTelegramMessage(
+        query.from.id,
+        "✅ Test completion recorded. No FCX reward or live campaign settlement was created.",
+      );
+      const next = record(result.next);
+      if (next) await showNext(query.from.id, next);
+      return true;
+    }
   }
 
   if (action === "report" || action === "reason") {

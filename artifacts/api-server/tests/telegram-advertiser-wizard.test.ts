@@ -10,6 +10,8 @@ import {
   skippedTelegramAdvertiserDraft,
   telegramAdvertiserSteps,
   campaignBudgetMeetsMinimum,
+  parseTelegramPostAdWizardCallback,
+  telegramPostAdResumeDraftCallback,
 } from "../src/lib/telegram-advertiser-validation.ts";
 import {
   telegramAdvertiserCampaignDashboard,
@@ -19,8 +21,13 @@ import {
   telegramAdvertiserSummary,
   insufficientAdvertisingBalanceMessage,
   minimumCampaignBudgetMessage,
+  telegramPostAdCampaignDashboard,
+  telegramPostAdCampaignFinancials,
+  telegramPostAdCampaignStatus,
 } from "../src/lib/telegram-advertiser-format.ts";
 import { handleTelegramAdvertiserCampaignCallback } from "../src/lib/telegram-advertiser-callback.ts";
+import { cleanupTelegramWizardMessages } from "../src/lib/telegram-wizard-messages.ts";
+import { telegramMyPostAdsEmpty } from "../src/lib/telegram-advertiser-menu.ts";
 import { parseTelegramBotLink } from "../../../supabase/functions/_shared/telegram-bot-campaign.ts";
 
 test("campaign wizard validates destination, budget, retention and targeting inputs", () => {
@@ -118,6 +125,214 @@ test("optional wizard skips save explicit no-retention and unrestricted targetin
   assert.deepEqual(skippedTelegramAdvertiserDraft("expires_at", { expires_at: "2027-01-01" }), { expires_at: null });
   assert.deepEqual(skippedTelegramAdvertiserDraft("daily_budget_usd", { daily_budget_usd: 2 }), { daily_budget_usd: null });
   assert.equal(skippedTelegramAdvertiserDraft("title", {}), null);
+});
+
+test("campaign wizard cleanup deletes only tracked prompt and answer and continues after Telegram refuses deletion", async () => {
+  const deleted: number[] = [];
+  await cleanupTelegramWizardMessages(
+    123,
+    456,
+    789,
+    async (_chatId, messageId) => {
+      deleted.push(messageId);
+      if (messageId === 456) throw new Error("message is no longer deletable");
+      return { success: true };
+    },
+    { campaignType: "group", step: "title" },
+  );
+  assert.deepEqual(deleted, [456, 789]);
+
+  const failed: number[] = [];
+  await cleanupTelegramWizardMessages(
+    123,
+    654,
+    987,
+    async (_chatId, messageId) => {
+      failed.push(messageId);
+      return {
+        success: false,
+        errorDescription: "message can't be deleted",
+      };
+    },
+    { campaignType: "group", step: "description" },
+  );
+  assert.deepEqual(failed, [654, 987]);
+
+  const duplicate: number[] = [];
+  await cleanupTelegramWizardMessages(
+    123,
+    456,
+    456,
+    async (_chatId, messageId) => {
+      duplicate.push(messageId);
+      return { success: true };
+    },
+    { campaignType: "group", step: "title" },
+  );
+  assert.deepEqual(duplicate, [456]);
+});
+
+const postAdDashboardCampaign = {
+  campaign_id: "campaign-1",
+  task_id: "task-1",
+  title: "Post Ad",
+  description: "Promote the post",
+  original_post_url: "https://example.com/post",
+  post_image_url: null,
+  campaign_status: "active",
+  task_status: "active",
+  budget_usd: 10,
+  reserved_usd: 10,
+  view_reward_spend_usd: 2,
+  platform_charge_spend_usd: 0.5,
+  refunded_usd: 1,
+  advertiser_cost_per_view_usd: 0.005,
+  user_reward_per_view_usd: 0.0031,
+  platform_charge_per_view_usd: 0.0019,
+  user_reward_per_view_fcx: 3.1,
+  max_views: 2000,
+  completed_views: 7,
+  view_seconds: 30,
+  expires_at: "2027-01-15T00:00:00.000Z",
+  today_view_reward_spend_usd: 0.3,
+  today_platform_charge_spend_usd: 0.2,
+  today_verified_views: 2,
+};
+
+test("Post Ad financial totals combine reward and platform ledger entries once", () => {
+  assert.deepEqual(telegramPostAdCampaignFinancials(postAdDashboardCampaign), {
+    reservedUsd: 10,
+    viewRewardSpendUsd: 2,
+    platformChargeSpendUsd: 0.5,
+    refundedUsd: 1,
+    spentUsd: 2.5,
+    remainingUsd: 6.5,
+    todaySpentUsd: 0.5,
+    totalVerifiedViews: 7,
+    todayVerifiedViews: 2,
+  });
+  const dashboard = telegramPostAdCampaignDashboard(postAdDashboardCampaign, {
+    pause: "pm:task-1:p:key",
+    resume: "pm:task-1:r:key",
+    edit: "pm:task-1:em:key",
+    fund: "pm:task-1:f0:key",
+    delete: "pm:task-1:d0:key",
+  }, new Date("2026-12-27T00:00:00.000Z"));
+  assert.match(dashboard.text, /Total expenditure:<\/b> \$2\.5000 USD/);
+  assert.match(dashboard.text, /Today's expenditure \(UTC\):<\/b> \$0\.5000 USD/);
+  assert.deepEqual(
+    dashboard.replyMarkup?.inline_keyboard.map((row) => row.map((button) => button.text)),
+    [["⏸ Pause", "✏️ Edit"], ["💰 Fund", "🗑 Delete"]],
+  );
+});
+
+test("Post Ad dashboard only exposes management actions supported by each state", () => {
+  const callbacks = {
+    pause: "pause",
+    resume: "resume",
+    edit: "edit",
+    fund: "fund",
+    delete: "delete",
+  };
+  const actions = (status: string, expiresAt = "2027-01-15T00:00:00.000Z") =>
+    telegramPostAdCampaignDashboard({
+      ...postAdDashboardCampaign,
+      campaign_status: status,
+      task_status: status,
+      expires_at: expiresAt,
+    }, callbacks, new Date("2026-12-27T00:00:00.000Z")).replyMarkup?.inline_keyboard
+      .flat().map((button) => button.text) ?? [];
+
+  assert.deepEqual(actions("pending_approval"), ["✏️ Edit", "🗑 Delete"]);
+  assert.deepEqual(actions("paused"), ["▶️ Resume", "✏️ Edit", "💰 Fund", "🗑 Delete"]);
+  assert.deepEqual(actions("rejected"), ["🗑 Delete"]);
+  assert.deepEqual(actions("completed"), []);
+  assert.deepEqual(actions("active", "2026-12-26T23:59:59.000Z"), ["🗑 Delete"]);
+  assert.equal(telegramPostAdCampaignStatus(
+    "completed", "completed", "2027-01-15T00:00:00.000Z",
+    new Date("2026-12-27T00:00:00.000Z"), 0, 0, true,
+  ), "Deleted");
+  assert.deepEqual(
+    telegramPostAdCampaignDashboard({
+      ...postAdDashboardCampaign,
+      is_deleted: true,
+    }, callbacks, new Date("2026-12-27T00:00:00.000Z")).replyMarkup,
+    undefined,
+  );
+});
+
+test("Post Ad dashboard labels all supported statuses and expiry", () => {
+  const now = new Date("2026-12-27T00:00:00.000Z");
+  for (const [status, expected] of [
+    ["pending_approval", "Pending Approval"],
+    ["active", "Active"],
+    ["paused", "Paused"],
+    ["rejected", "Rejected"],
+    ["completed", "Completed"],
+  ] as const) {
+    assert.equal(telegramPostAdCampaignStatus(status, status, "2027-01-15T00:00:00.000Z", now), expected);
+  }
+  assert.equal(telegramPostAdCampaignStatus(
+    "active",
+    "active",
+    "2026-12-26T23:59:59.000Z",
+    now,
+  ), "Expired");
+  assert.equal(telegramPostAdCampaignStatus(
+    "completed",
+    "completed",
+    "2026-12-26T23:59:59.000Z",
+    now,
+  ), "Completed");
+  assert.equal(telegramPostAdCampaignStatus(
+    "active",
+    "active",
+    "2027-01-15T00:00:00.000Z",
+    now,
+    20,
+    20,
+  ), "Completed");
+});
+
+test("Post Ad empty state uses the existing My Ads navigation keyboard", () => {
+  const empty = telegramMyPostAdsEmpty();
+  assert.match(empty.text, /📄 My Post Ads/);
+  assert.match(empty.text, /Your Post Ad campaigns will appear here after you submit them/);
+  assert.match(empty.text, /You currently have no Post Ad campaigns/);
+  assert.deepEqual(empty.replyMarkup.keyboard[0], ["📣 My Chat Ads", "🤖 My Bot Ads"]);
+  assert.ok(empty.replyMarkup.keyboard.flat().includes("📄 My Post Ads"));
+});
+
+test("Post Ad draft resume buttons use the protected Post Ad wizard callback format", () => {
+  const wizardId = "01234567-89ab-cdef-0123-456789abcdef";
+  const callback = telegramPostAdResumeDraftCallback(wizardId, 12);
+  assert.equal(callback, `paw:${wizardId}:12:resume`);
+  assert.deepEqual(parseTelegramPostAdWizardCallback(callback), {
+    wizardId,
+    version: 12,
+    action: "resume",
+  });
+  assert.equal(parseTelegramPostAdWizardCallback(`paw:${wizardId}:12:unknown`), null);
+});
+
+test("wizard cleanup uses per-session prompt and response IDs for every campaign type", async () => {
+  for (const campaignType of ["channel", "group", "bot", "post_ad"]) {
+    const deleted: Array<{ chatId: number | string; messageId: number }> = [];
+    await cleanupTelegramWizardMessages(
+      500 + campaignType.length,
+      100 + campaignType.length,
+      200 + campaignType.length,
+      async (chatId, messageId) => {
+        deleted.push({ chatId, messageId });
+        return { success: true };
+      },
+      { campaignType, step: "description" },
+    );
+    assert.deepEqual(deleted, [
+      { chatId: 500 + campaignType.length, messageId: 100 + campaignType.length },
+      { chatId: 500 + campaignType.length, messageId: 200 + campaignType.length },
+    ]);
+  }
 });
 
 test("Skip callbacks are compact and reject malformed or unknown actions", () => {

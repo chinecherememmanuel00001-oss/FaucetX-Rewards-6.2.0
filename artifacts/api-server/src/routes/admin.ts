@@ -4,6 +4,17 @@ import { logger } from "../lib/logger.js";
 import { sendTelegramMessage } from "../lib/telegram-bot.js";
 import { notifyWithdrawalApproved } from "../lib/withdrawal-notifications.js";
 import { validateTelegramChannelCampaignSettings } from "../lib/telegram-channel-campaign-settings.js";
+import { sanitizeAdminPlatformSettings } from "../lib/admin-platform-settings.js";
+import {
+  telegramBotDepositSettingKeys,
+  validateTelegramBotDepositSettings,
+} from "../lib/telegram-bot-deposit-settings.js";
+import { faucetPayMerchantUsername } from "../lib/faucetpay.js";
+import {
+  tonConnectDepositSettingKeys,
+  validateTonConnectDepositSettings,
+} from "../lib/ton-connect-deposit-settings.js";
+import { normalizeTonAddress } from "../lib/ton-connect-deposit.js";
 
 const router: IRouter = Router();
 
@@ -26,7 +37,48 @@ const READONLY_FIELDS = new Set([
   "created_at",
   "updated_at",
   "telegram_channel_min_budget_usd",
+  "faucetpay_configuration_ready",
+  "faucetpay_callback_url",
+  "ton_connect_configuration_ready",
+  "ton_connect_monitoring_status",
+  "ton_connect_usdt_jetton_master",
 ]);
+
+function adminPlatformSettings(settings: Record<string, unknown>): Record<string, unknown> {
+  let callbackUrl: string | null = null;
+  const apiUrl = process.env["PUBLIC_API_URL"];
+  if (apiUrl) {
+    try {
+      const parsed = new URL(apiUrl);
+      if (parsed.protocol === "https:" && !parsed.username && !parsed.password) {
+        callbackUrl = `${parsed.origin}/api/advertiser/faucetpay-ipn`;
+      }
+    } catch {
+      callbackUrl = null;
+    }
+  }
+  const merchant = faucetPayMerchantUsername(
+    process.env["FAUCETPAY_MERCHANT_USERNAME"] || settings["faucetpay_merchant_username"],
+  );
+  const tonConnectConfigured = Boolean(
+    typeof settings["ton_connect_treasury_address"] === "string" &&
+    settings["ton_connect_treasury_address"] &&
+    process.env["TONCENTER_API_KEY"],
+  );
+  return {
+    ...sanitizeAdminPlatformSettings(settings),
+    faucetpay_configuration_ready: Boolean(
+      settings["faucetpay_enabled"] === true &&
+      merchant &&
+      callbackUrl &&
+      settings["faucetpay_pricing_currency"] === "USDT",
+    ),
+    faucetpay_callback_url: callbackUrl,
+    ton_connect_configuration_ready: tonConnectConfigured,
+    ton_connect_monitoring_status: process.env["TONCENTER_API_KEY"] ? "configured" : "not_configured",
+    ton_connect_usdt_jetton_master: "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs",
+  };
+}
 const DAILY_MISSION_BOOLEAN_SETTINGS = new Set([
   "daily_missions_enabled",
   "daily_channel_visit_enabled",
@@ -587,6 +639,54 @@ router.put("/admin/settings", async (req: Request, res: Response) => {
       if (!READONLY_FIELDS.has(k)) payload[k] = v;
     }
 
+    if (telegramBotDepositSettingKeys.some((key) => key in payload)) {
+      const { data: current, error: settingsError } = await admin
+        .from("platform_settings")
+        .select("bot_crypto_enabled,bot_crypto_min_deposit_usd,bot_crypto_max_deposit_usd,faucetpay_enabled,faucetpay_merchant_username,faucetpay_pricing_currency,bot_faucetpay_min_deposit_usd,bot_faucetpay_max_deposit_usd,bot_card_min_deposit_usd,telegram_stars_enabled,telegram_stars_per_usd,bot_telegram_stars_min_deposit_usd,bot_telegram_stars_max_deposit_usd,bot_ton_connect_min_deposit_usd")
+        .eq("id", 1)
+        .single();
+      if (settingsError || !current) {
+        throw Object.assign(new Error("Could not load current Bot Deposit Methods settings"), { status: 500 });
+      }
+      const validationError = validateTelegramBotDepositSettings(payload, current);
+      if (validationError) {
+        throw Object.assign(new Error(validationError), { status: 400 });
+      }
+      const nextFaucetPayEnabled = typeof payload["faucetpay_enabled"] === "boolean"
+        ? payload["faucetpay_enabled"]
+        : current.faucetpay_enabled;
+      const nextFaucetPayMerchant = faucetPayMerchantUsername(
+        process.env["FAUCETPAY_MERCHANT_USERNAME"] ||
+          payload["faucetpay_merchant_username"] ||
+          current.faucetpay_merchant_username,
+      );
+      if (nextFaucetPayEnabled && !nextFaucetPayMerchant) {
+        throw Object.assign(new Error("Configure a valid FaucetPay merchant username before enabling deposits"), { status: 400 });
+      }
+    }
+    if (tonConnectDepositSettingKeys.some((key) => key in payload)) {
+      const { data: current, error: settingsError } = await admin
+        .from("platform_settings")
+        .select("*")
+        .eq("id", 1)
+        .single();
+      if (settingsError || !current) {
+        throw Object.assign(new Error("Could not load current TON Connect settings"), { status: 500 });
+      }
+      const currentSettings: Record<string, unknown> = Object.assign({}, current);
+      const validationError = validateTonConnectDepositSettings(payload, currentSettings, {
+        tonCenterApiKeyPresent: Boolean(process.env["TONCENTER_API_KEY"]),
+      });
+      if (validationError) {
+        throw Object.assign(new Error(validationError), { status: 400 });
+      }
+      const treasury = payload["ton_connect_treasury_address"] ??
+        currentSettings["ton_connect_treasury_address"];
+      if (typeof treasury === "string" && treasury.trim()) {
+        payload["ton_connect_treasury_address"] = normalizeTonAddress(treasury.trim());
+      }
+    }
+
     const channelCampaignSettingKeys = [
       "telegram_channel_global_cpc_usd",
       "telegram_channel_user_reward_usd",
@@ -628,10 +728,47 @@ router.put("/admin/settings", async (req: Request, res: Response) => {
       }
     }
 
+    const postAdPricingSettingKeys = [
+      "post_ad_minimum_cost_per_view_usd",
+      "post_ad_platform_charge_per_view_usd",
+      "post_ad_minimum_campaign_budget_usd",
+    ];
+    if (postAdPricingSettingKeys.some((key) => key in payload)) {
+      const { data: current, error: settingsError } = await admin
+        .from("platform_settings")
+        .select(postAdPricingSettingKeys.join(","))
+        .eq("id", 1)
+        .single();
+      if (settingsError || !current) {
+        throw Object.assign(new Error("Could not load current View Post pricing settings"), { status: 500 });
+      }
+      const next = Object.assign({}, current, payload) as Record<string, unknown>;
+      const minimumCost = next["post_ad_minimum_cost_per_view_usd"];
+      const platformCharge = next["post_ad_platform_charge_per_view_usd"];
+      const minimumBudget = next["post_ad_minimum_campaign_budget_usd"];
+      if (
+        typeof minimumCost !== "number" || !Number.isFinite(minimumCost) || minimumCost <= 0 ||
+        Number(minimumCost.toFixed(4)) !== minimumCost ||
+        typeof platformCharge !== "number" || !Number.isFinite(platformCharge) ||
+        platformCharge < 0 || Number(platformCharge.toFixed(4)) !== platformCharge ||
+        platformCharge >= minimumCost ||
+        typeof minimumBudget !== "number" || !Number.isFinite(minimumBudget) ||
+        minimumBudget <= 0 || Number(minimumBudget.toFixed(4)) !== minimumBudget
+      ) {
+        throw Object.assign(
+          new Error("View Post prices must use at most four decimals, with positive minimum cost and budget and a platform charge below the minimum total cost"),
+          { status: 400 },
+        );
+      }
+    }
+
     for (const key of DAILY_MISSION_BOOLEAN_SETTINGS) {
       if (key in payload && typeof payload[key] !== "boolean") {
         throw Object.assign(new Error(`${key} must be a boolean`), { status: 400 });
       }
+    }
+    if ("nowpayments_enabled" in payload && typeof payload["nowpayments_enabled"] !== "boolean") {
+      throw Object.assign(new Error("nowpayments_enabled must be a boolean"), { status: 400 });
     }
     for (const key of MINING_BOOLEAN_SETTINGS) {
       if (key in payload && typeof payload[key] !== "boolean") {
@@ -662,6 +799,28 @@ router.put("/admin/settings", async (req: Request, res: Response) => {
     }
     if ("bot_admin_mode" in payload && typeof payload["bot_admin_mode"] !== "boolean") {
       throw Object.assign(new Error("bot_admin_mode must be a boolean"), { status: 400 });
+    }
+    if ("bot_test_mode" in payload && typeof payload["bot_test_mode"] !== "boolean") {
+      throw Object.assign(new Error("bot_test_mode must be a boolean"), { status: 400 });
+    }
+    if ("bot_test_mode" in payload || payload["bot_admin_mode"] === false) {
+      const { data: current, error: modeError } = await admin
+        .from("platform_settings")
+        .select("bot_admin_mode,bot_test_mode")
+        .eq("id", 1)
+        .single();
+      if (modeError || !current) {
+        throw Object.assign(new Error("Could not verify Telegram Bot Admin Mode settings"), { status: 500 });
+      }
+      const nextAdminMode = typeof payload["bot_admin_mode"] === "boolean"
+        ? payload["bot_admin_mode"]
+        : current.bot_admin_mode;
+      const nextTestMode = typeof payload["bot_test_mode"] === "boolean"
+        ? payload["bot_test_mode"]
+        : current.bot_test_mode;
+      if (nextTestMode && !nextAdminMode) {
+        throw Object.assign(new Error("Test Mode requires Bot Admin Mode to be ON"), { status: 400 });
+      }
     }
     if ("daily_follow_signup_window_days" in payload) {
       const value = payload["daily_follow_signup_window_days"];
@@ -824,7 +983,7 @@ router.put("/admin/settings", async (req: Request, res: Response) => {
       });
     }
 
-    res.json({ success: true, settings: fresh });
+    res.json({ success: true, settings: adminPlatformSettings(fresh) });
   } catch (err) {
     handleError(res, err);
   }
@@ -1234,7 +1393,7 @@ router.get("/admin/settings", async (req: Request, res: Response) => {
       throw Object.assign(new Error("Settings not found"), { status: 404 });
     }
 
-    res.json({ settings: data });
+    res.json({ settings: adminPlatformSettings(data) });
   } catch (err) {
     handleError(res, err);
   }

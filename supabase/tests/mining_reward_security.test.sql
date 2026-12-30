@@ -1,6 +1,6 @@
 BEGIN;
 
-SELECT plan(16);
+SELECT plan(18);
 
 SET LOCAL ROLE postgres;
 INSERT INTO auth.users (id) VALUES
@@ -41,6 +41,7 @@ CREATE TEMP TABLE mining_security_test_state (
   key text PRIMARY KEY,
   value boolean NOT NULL
 );
+GRANT SELECT, INSERT ON mining_security_test_state TO authenticated;
 
 SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-000000009601', true);
@@ -57,6 +58,24 @@ SELECT is(
   )->>'success',
   'false',
   'client-supplied ad event IDs cannot settle mining boosts'
+);
+SELECT is(
+  public.verify_ad_view(
+    '00000000-0000-0000-0000-000000009621',
+    'unknown-provider',
+    'client-forged-ad-event'
+  )->>'error',
+  'Invalid ad verification request',
+  'unsupported providers are rejected'
+);
+SELECT is(
+  public.verify_ad_view(
+    NULL,
+    'adsgram',
+    'client-forged-ad-event'
+  )->>'error',
+  'Invalid ad verification request',
+  'missing ad view identifiers are rejected'
 );
 SELECT is(
   (SELECT completion_count FROM public.ad_views
@@ -134,6 +153,7 @@ SELECT ok(
 );
 
 SET LOCAL ROLE service_role;
+SELECT set_config('request.jwt.claim.role', 'service_role', true);
 SELECT set_config('request.jwt.claim.sub', '', true);
 SELECT is(
   public.claim_mining('00000000-0000-0000-0000-000000009611')->>'error',

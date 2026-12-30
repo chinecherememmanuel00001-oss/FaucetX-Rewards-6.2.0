@@ -77,6 +77,183 @@ export function formatCampaignDate(value: unknown): string {
     : `${date.toISOString().slice(0, 10)} UTC`;
 }
 
+export type TelegramPostAdCampaignView = {
+  campaign_id: string;
+  task_id: string;
+  title: unknown;
+  description: unknown;
+  original_post_url: unknown;
+  post_image_url: unknown;
+  campaign_status: unknown;
+  task_status: unknown;
+  is_deleted?: unknown;
+  budget_usd: unknown;
+  reserved_usd: unknown;
+  view_reward_spend_usd: unknown;
+  platform_charge_spend_usd: unknown;
+  refunded_usd: unknown;
+  advertiser_cost_per_view_usd: unknown;
+  user_reward_per_view_usd: unknown;
+  platform_charge_per_view_usd: unknown;
+  user_reward_per_view_fcx: unknown;
+  max_views: unknown;
+  completed_views: unknown;
+  view_seconds: unknown;
+  expires_at: unknown;
+  today_view_reward_spend_usd: unknown;
+  today_platform_charge_spend_usd: unknown;
+  today_verified_views: unknown;
+};
+
+export function telegramPostAdCampaignFinancials(campaign: TelegramPostAdCampaignView) {
+  const amount = (value: unknown) => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  };
+  const reservedUsd = amount(campaign.reserved_usd);
+  const viewRewardSpendUsd = amount(campaign.view_reward_spend_usd);
+  const platformChargeSpendUsd = amount(campaign.platform_charge_spend_usd);
+  const refundedUsd = amount(campaign.refunded_usd);
+  const todayViewRewardSpendUsd = amount(campaign.today_view_reward_spend_usd);
+  const todayPlatformChargeSpendUsd = amount(campaign.today_platform_charge_spend_usd);
+  return {
+    reservedUsd,
+    viewRewardSpendUsd,
+    platformChargeSpendUsd,
+    refundedUsd,
+    spentUsd: viewRewardSpendUsd + platformChargeSpendUsd,
+    remainingUsd: Math.max(0, reservedUsd - viewRewardSpendUsd - platformChargeSpendUsd - refundedUsd),
+    todaySpentUsd: todayViewRewardSpendUsd + todayPlatformChargeSpendUsd,
+    totalVerifiedViews: Math.max(0, Math.trunc(amount(campaign.completed_views))),
+    todayVerifiedViews: Math.max(0, Math.trunc(amount(campaign.today_verified_views))),
+  };
+}
+
+export function telegramPostAdCampaignStatus(
+  campaignStatus: unknown,
+  taskStatus: unknown,
+  expiresAt: unknown,
+  now = new Date(),
+  completedViews = 0,
+  maxViews = 0,
+  isDeleted = false,
+): string {
+  if (isDeleted) return "Deleted";
+  const campaign = typeof campaignStatus === "string" ? campaignStatus : "";
+  const task = typeof taskStatus === "string" ? taskStatus : "";
+  const expiration = typeof expiresAt === "string" ? Date.parse(expiresAt) : Number.NaN;
+  if (campaign === "completed" || task === "completed" ||
+      (maxViews > 0 && completedViews >= maxViews)) return "Completed";
+  if (Number.isFinite(expiration) && expiration <= now.getTime() && campaign !== "rejected") {
+    return "Expired";
+  }
+  const labels: Record<string, string> = {
+    pending_approval: "Pending Approval",
+    active: "Active",
+    paused: "Paused",
+    rejected: "Rejected",
+  };
+  return labels[campaign] ?? labels[task] ?? "Status unavailable";
+}
+
+export function telegramPostAdCampaignDashboard(
+  campaign: TelegramPostAdCampaignView,
+  managementCallbacks?: {
+    pause: string;
+    resume: string;
+    edit: string;
+    fund: string;
+    delete: string;
+  },
+  now = new Date(),
+): {
+  text: string;
+  replyMarkup?: { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> };
+} {
+  const financials = telegramPostAdCampaignFinancials(campaign);
+  const maxViews = Math.max(0, Math.trunc(Number(campaign.max_views) || 0));
+  const progress = maxViews > 0
+    ? Math.min(100, financials.totalVerifiedViews / maxViews * 100)
+    : 0;
+  const usd = (value: unknown) => {
+    const amount = Number(value);
+    return Number.isFinite(amount) ? amount.toFixed(4) : "0.0000";
+  };
+  const status = telegramPostAdCampaignStatus(
+    campaign.campaign_status,
+    campaign.task_status,
+    campaign.expires_at,
+    now,
+    financials.totalVerifiedViews,
+    maxViews,
+    campaign.is_deleted === true,
+  );
+  const postUrl = typeof campaign.original_post_url === "string"
+    ? campaign.original_post_url
+    : "";
+  const imageUrl = typeof campaign.post_image_url === "string"
+    ? campaign.post_image_url
+    : "";
+  const text = [
+    `<b>${escapeTelegramHtml(campaign.title || "Post Ad campaign")}</b>`,
+    campaign.description
+      ? `<b>Description:</b> ${escapeTelegramHtml(campaign.description)}`
+      : "",
+    `<b>Status:</b> ${status}`,
+    `<b>Total budget:</b> $${usd(campaign.budget_usd)} USD`,
+    `<b>Reserved:</b> $${financials.reservedUsd.toFixed(4)} USD`,
+    `<b>Remaining campaign budget:</b> $${financials.remainingUsd.toFixed(4)} USD`,
+    `<b>Total expenditure:</b> $${financials.spentUsd.toFixed(4)} USD`,
+    `<b>Refunded:</b> $${financials.refundedUsd.toFixed(4)} USD`,
+    `<b>Today's expenditure (UTC):</b> $${financials.todaySpentUsd.toFixed(4)} USD`,
+    `<b>Today's verified views (UTC):</b> ${financials.todayVerifiedViews}`,
+    `<b>Total verified views:</b> ${financials.totalVerifiedViews}`,
+    `<b>Advertiser cost per verified view:</b> $${usd(campaign.advertiser_cost_per_view_usd)} USD`,
+    `<b>User reward per view:</b> $${usd(campaign.user_reward_per_view_usd)} USD (${usd(campaign.user_reward_per_view_fcx)} FCX)`,
+    `<b>Platform charge per view:</b> $${usd(campaign.platform_charge_per_view_usd)} USD`,
+    `<b>Maximum available views:</b> ${maxViews}`,
+    `<b>Campaign progress:</b> ${financials.totalVerifiedViews}/${maxViews} views (${progress.toFixed(1)}%)`,
+    `<b>Viewing duration:</b> ${Math.max(0, Math.trunc(Number(campaign.view_seconds) || 0))} seconds`,
+    `<b>Expires:</b> ${escapeTelegramHtml(formatCampaignDate(campaign.expires_at))}`,
+    postUrl ? `<b>Original post:</b> <a href="${escapeTelegramHtml(postUrl)}">${escapeTelegramHtml(postUrl)}</a>` : "",
+    imageUrl ? `<b>Post image:</b> <a href="${escapeTelegramHtml(imageUrl)}">Open image</a>` : "",
+  ].filter(Boolean).join("\n");
+  const statusValue = typeof campaign.campaign_status === "string"
+    ? campaign.campaign_status
+    : "";
+  const taskStatus = typeof campaign.task_status === "string" ? campaign.task_status : "";
+  const active = statusValue === "active" && taskStatus === "active";
+  const paused = statusValue === "paused" && taskStatus === "paused";
+  const pending = statusValue === "pending_approval" && taskStatus === "pending_approval";
+  const rejected = statusValue === "rejected" && taskStatus === "rejected";
+  const expired = status === "Expired";
+  const actions: Array<{ text: string; callback_data: string }> = [];
+  if (managementCallbacks && !campaign.is_deleted && (active || paused || pending || rejected)) {
+    if (active && !expired) {
+      actions.push({ text: "⏸ Pause", callback_data: managementCallbacks.pause });
+    } else if (paused && !expired) {
+      actions.push({ text: "▶️ Resume", callback_data: managementCallbacks.resume });
+    }
+    if (!expired && (active || paused || pending)) {
+      actions.push({ text: "✏️ Edit", callback_data: managementCallbacks.edit });
+    }
+    if (!expired && (active || paused)) {
+      actions.push({ text: "💰 Fund", callback_data: managementCallbacks.fund });
+    }
+    actions.push({ text: "🗑 Delete", callback_data: managementCallbacks.delete });
+  }
+  const actionRows: Array<Array<{ text: string; callback_data: string }>> = [];
+  for (let index = 0; index < actions.length; index += 2) {
+    actionRows.push(actions.slice(index, index + 2));
+  }
+  return {
+    text,
+    ...(actionRows.length
+      ? { replyMarkup: { inline_keyboard: actionRows } }
+      : {}),
+  };
+}
+
 export function telegramAdvertiserSummary(
   wizard: SummaryWizard,
   draft: JsonRecord,

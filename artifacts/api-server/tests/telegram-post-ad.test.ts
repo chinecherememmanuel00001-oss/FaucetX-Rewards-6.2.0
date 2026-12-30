@@ -8,6 +8,14 @@ import {
   telegramPostAdEntryAction,
   telegramPostAdPhotoCaption,
 } from "../src/lib/telegram-post-ad.ts";
+import {
+  detectTelegramPostAdImageFormat,
+  telegramPostAdCostPerViewPrompt,
+  telegramPostAdKnownSubmissionFailure,
+  telegramPostAdUnexpectedFailureMessage,
+  parseTelegramPostAdWizardInput,
+  telegramPostAdWizardSummary,
+} from "../src/lib/telegram-post-ad-wizard.ts";
 
 const campaign = {
   campaign_id: "00000000-0000-4000-8000-000000000101",
@@ -18,6 +26,9 @@ const campaign = {
   post_image_url: "https://example.com/post.jpg",
   reward_fcx: 25,
   reward_usd: 0.025,
+  user_reward_usd: 0.024,
+  advertiser_cost_per_view_usd: 0.0259,
+  platform_charge_per_view_usd: 0.0019,
   view_seconds: 30,
 };
 
@@ -31,17 +42,146 @@ test("View Post is only on the Start Earning keyboard", () => {
   assert.equal(earningButtons.includes("🏠 Home"), true);
 });
 
-test("View Post routes to bot browsing and New Post Ad keeps its advertiser setup", () => {
+test("View Post routes to browsing and New Post Ad starts the in-chat wizard", () => {
   assert.equal(telegramPostAdEntryAction("📃 View Post"), "browse");
-  assert.equal(telegramPostAdEntryAction("📄 New Post Ad"), "advertiser_setup");
+  assert.equal(telegramPostAdEntryAction("📄 New Post Ad"), "wizard");
   assert.equal(telegramPostAdEntryAction("💸 Start Earning"), null);
+});
+
+test("Post Ad wizard validates every text field and rejects invalid values", () => {
+  assert.deepEqual(parseTelegramPostAdWizardInput("title", "A product launch"), {
+    key: "title",
+    value: "A product launch",
+  });
+  assert.deepEqual(parseTelegramPostAdWizardInput("description", "A public product announcement."), {
+    key: "description",
+    value: "A public product announcement.",
+  });
+  assert.deepEqual(parseTelegramPostAdWizardInput("original_post_url", "https://example.com/post"), {
+    key: "original_post_url",
+    value: "https://example.com/post",
+  });
+  assert.deepEqual(parseTelegramPostAdWizardInput("post_image", "⏭️ Skip Image"), {
+    key: "post_image_url",
+    value: null,
+  });
+  assert.deepEqual(parseTelegramPostAdWizardInput("reward_fcx", "0.0050"), {
+    key: "cost_per_view_usd",
+    value: 0.005,
+  });
+  assert.deepEqual(parseTelegramPostAdWizardInput("view_seconds", "45"), {
+    key: "view_seconds",
+    value: 45,
+  });
+  assert.deepEqual(parseTelegramPostAdWizardInput("budget_usd", "12.50"), {
+    key: "budget_usd",
+    value: 12.5,
+  });
+  assert.deepEqual(parseTelegramPostAdWizardInput("duration_days", "30"), {
+    key: "duration_days",
+    value: 30,
+  });
+
+  assert.match(String(parseTelegramPostAdWizardInput("title", "no")), /3 and 100/);
+  assert.match(String(parseTelegramPostAdWizardInput("description", "short")), /10 and 2,000/);
+  assert.match(String(parseTelegramPostAdWizardInput("original_post_url", "http://example.com/post")), /HTTPS/);
+  assert.match(String(parseTelegramPostAdWizardInput("original_post_url", "https://127.0.0.1/post")), /public HTTPS/);
+  assert.match(String(parseTelegramPostAdWizardInput("reward_fcx", "-1")), /positive USD cost/);
+  assert.match(String(parseTelegramPostAdWizardInput("reward_fcx", "1.12345")), /4 decimal/);
+  assert.match(String(parseTelegramPostAdWizardInput("view_seconds", "4")), /5 to 3,600/);
+  assert.match(String(parseTelegramPostAdWizardInput("budget_usd", "0")), /positive USD/);
+  assert.match(String(parseTelegramPostAdWizardInput("duration_days", "91")), /1 to 90/);
+});
+
+test("Post Ad cost prompt includes the configured minimum in bold", () => {
+  const prompt = telegramPostAdCostPerViewPrompt(0.005);
+  assert.match(prompt, /💰 Cost per verified view \(USD\)/);
+  assert.match(prompt, /<b>Minimum:<\/b> <b>0\.005 USD<\/b>$/);
+});
+
+test("Post Ad submission failures show specific reasons and safe references", () => {
+  const insufficient = telegramPostAdKnownSubmissionFailure({
+    error_code: "insufficient_advertising_balance",
+    required_budget_usd: 10,
+    available_advertising_balance_usd: 4,
+    shortfall_usd: 6,
+  });
+  assert.match(insufficient ?? "", /Advertising Balance is insufficient/);
+  assert.match(insufficient ?? "", /Required:<\/b> \$10 USD/);
+  assert.match(insufficient ?? "", /Available:<\/b> \$4 USD/);
+
+  const minimum = telegramPostAdKnownSubmissionFailure({
+    error_code: "minimum_campaign_budget_not_met",
+    minimum_budget_usd: 0.1,
+  });
+  assert.match(minimum ?? "", /configured minimum of \$0\.1 USD/);
+
+  const invalidCost = telegramPostAdKnownSubmissionFailure({
+    error_code: "post_ad_cost_below_minimum",
+    minimum_cost_per_view_usd: 0.005,
+  });
+  assert.match(invalidCost ?? "", /cost per verified view is below/);
+  assert.equal(telegramPostAdKnownSubmissionFailure({ error_code: "unexpected" }), null);
+  assert.match(
+    telegramPostAdUnexpectedFailureMessage("ref-123"),
+    /Error reference:<\/b> <code>ref-123<\/code>/,
+  );
+});
+
+test("Post Ad review summary includes escaped campaign details and all spending terms", () => {
+  const summary = telegramPostAdWizardSummary({
+    title: "<My Post>",
+    description: "Sponsored announcement",
+    original_post_url: "https://example.com/post",
+    post_image_url: "https://example.com/image.jpg",
+    cost_per_view_usd: 0.005,
+    view_seconds: 45,
+    budget_usd: 12.5,
+    duration_days: 30,
+  }, false, {
+    minimumCostPerViewUsd: 0.005,
+    platformChargePerViewUsd: 0.0019,
+    minimumCampaignBudgetUsd: 0.1,
+    usdPerFcx: 0.001,
+  });
+  assert.match(summary, /&lt;My Post&gt;/);
+  assert.match(summary, /https:\/\/example\.com\/post/);
+  assert.match(summary, /Post image:<\/b> Uploaded/);
+  assert.match(summary, /Cost per verified view:<\/b> \$0\.0050 USD/);
+  assert.match(summary, /User reward:<\/b> \$0\.0031 USD \(3\.1 FCX\)/);
+  assert.match(summary, /Platform charge:<\/b> \$0\.0019 USD/);
+  assert.match(summary, /Estimated maximum available views:<\/b> 2,500/);
+  assert.match(summary, /45 seconds/);
+  assert.match(summary, /\$12\.5 USD/);
+  assert.match(summary, /30 days/);
+  assert.doesNotMatch(summary, /web_app|view=post-ad|Open Post Ad Setup/i);
+});
+
+test("Post Ad image validation accepts only supported image signatures", () => {
+  assert.deepEqual(
+    detectTelegramPostAdImageFormat(
+      new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    ),
+    { type: "image/png", ext: "png" },
+  );
+  assert.deepEqual(
+    detectTelegramPostAdImageFormat(new Uint8Array([0xff, 0xd8, 0xff])),
+    { type: "image/jpeg", ext: "jpg" },
+  );
+  assert.deepEqual(
+    detectTelegramPostAdImageFormat(
+      new TextEncoder().encode("RIFFxxxxWEBP"),
+    ),
+    { type: "image/webp", ext: "webp" },
+  );
+  assert.equal(detectTelegramPostAdImageFormat(new TextEncoder().encode("not an image")), null);
 });
 
 test("Post Ad cards include the disclaimer, escaped campaign data, reward, USD and duration", () => {
   const text = telegramPostAdCampaignCardText(campaign);
   assert.match(text, /third-party advertisement/i);
   assert.match(text, /&lt;Sponsored post&gt;/);
-  assert.match(text, /25 FCX \(≈ \$0\.0250 USD\)/);
+  assert.match(text, /25 FCX \(≈ \$0\.0240 USD\)/);
   assert.match(text, /30 seconds/);
   assert.match(text, /Press 👁 View Post/);
   assert.match(text, /Press ✅ Viewed/);
@@ -50,6 +190,7 @@ test("Post Ad cards include the disclaimer, escaped campaign data, reward, USD a
   const photoCaption = telegramPostAdPhotoCaption(campaign);
   assert.match(photoCaption, /third-party advertisement/i);
   assert.match(photoCaption, /25 FCX/);
+  assert.match(photoCaption, /≈ \$0\.0240 USD/);
   assert.match(photoCaption, /30 seconds/);
   assert.ok(photoCaption.length <= 1024);
   const longTitle = telegramPostAdPhotoCaption({

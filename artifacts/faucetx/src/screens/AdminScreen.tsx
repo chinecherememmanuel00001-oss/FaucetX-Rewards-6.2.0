@@ -505,23 +505,35 @@ function EconomyTab() {
 
   useEffect(() => {
     (async () => {
-      const [{ data }, levelResp] = await Promise.all([
-        supabase.from('platform_settings').select('*').limit(1).single(),
-        fetch(apiUrl('/api/admin/withdrawal-levels')),
-      ]);
+      try {
+        const session = (await supabase.auth.getSession()).data.session;
+        if (!session) throw new Error('Not authenticated');
+        const [{ settings }, levelResp] = await Promise.all([
+          fetch(apiUrl('/api/admin/settings'), {
+            headers: { Authorization: `Bearer ${session.access_token}` },
+          }).then(async (response) => {
+            const data = await readApiResponse(response);
+            if (!response.ok || !data.settings || typeof data.settings !== 'object') {
+              throw new Error(apiErrorMessage(data, response, 'Could not load platform settings'));
+            }
+            return data as { settings: PlatformSettings };
+          }),
+          fetch(apiUrl('/api/admin/withdrawal-levels')),
+        ]);
+        setSettings(settings);
+        setDraft(settings);
 
-      if (data) {
-        setSettings(data as PlatformSettings);
-        setDraft(data as PlatformSettings);
-      }
-
-      if (levelResp.ok) {
-        const levelData = await readApiResponse(levelResp);
-        if (Array.isArray(levelData.levels)) {
-          setWithdrawalLevels(levelData.levels as typeof withdrawalLevels);
+        if (levelResp.ok) {
+          const levelData = await readApiResponse(levelResp);
+          if (Array.isArray(levelData.levels)) {
+            setWithdrawalLevels(levelData.levels as typeof withdrawalLevels);
+          }
         }
+      } catch (error) {
+        showToast('error', 'Settings unavailable', error instanceof Error ? error.message : 'Could not load platform settings');
+      } finally {
+        setLoading(false);
       }
-      setLoading(false);
     })();
   }, []);
 
@@ -623,7 +635,7 @@ function EconomyTab() {
   function field(
     key: keyof PlatformSettings,
     label: string,
-    opts?: { step?: number; min?: number; max?: number; type?: 'toggle' | 'text' | 'url'; placeholder?: string }
+    opts?: { step?: number; min?: number; max?: number; type?: 'toggle' | 'text' | 'url'; placeholder?: string; disabled?: boolean }
   ) {
     if (!draft) return null;
     const val = draft[key];
@@ -632,8 +644,16 @@ function EconomyTab() {
         <div className="flex items-center justify-between py-2">
           <span className="text-sm font-medium text-white">{label}</span>
           <button
-            onClick={() => setDraft((d) => d ? { ...d, [key]: !val } : d)}
-            className={`w-12 h-6 rounded-full transition-all relative ${val ? 'bg-btn' : 'bg-white/10'}`}
+            type="button"
+            disabled={opts.disabled}
+            onClick={() => setDraft((d) => {
+              if (!d) return d;
+              if (key === 'bot_admin_mode' && d.bot_admin_mode) {
+                return { ...d, bot_admin_mode: false, bot_test_mode: false };
+              }
+              return { ...d, [key]: !val };
+            })}
+            className={`w-12 h-6 rounded-full transition-all relative disabled:cursor-not-allowed disabled:opacity-40 ${val ? 'bg-btn' : 'bg-white/10'}`}
           >
             <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white shadow transition-all ${val ? 'left-6' : 'left-0.5'}`} />
           </button>
@@ -736,11 +756,17 @@ function EconomyTab() {
 
       <Section id="telegram-bot-admin-mode" title="Telegram Bot Administration" icon={Send}>
         <p className="text-xs leading-5 text-muted">
-          When enabled, the primary administrator receives admin privileges inside the Telegram bot and can test advertiser campaigns without advertising balance or minimum-budget restrictions. When disabled, the administrator's bot account behaves like a normal user.
+          Bot Admin Mode gives the verified primary Telegram administrator bot privileges. Test Mode separately routes campaign setup into isolated test records; it never creates live campaigns or changes balances.
         </p>
         {field('bot_admin_mode', 'Bot Admin Mode', { type: 'toggle' })}
+        {field('bot_test_mode', 'Test Mode', {
+          type: 'toggle',
+          disabled: !draft.bot_admin_mode,
+        })}
         <p className="text-xs text-muted">
-          Current state: <strong className="text-white">{draft.bot_admin_mode ? 'ON' : 'OFF'}</strong>
+          Bot Admin Mode: <strong className="text-white">{draft.bot_admin_mode ? 'ON' : 'OFF'}</strong>
+          {' · '}
+          Test Mode: <strong className="text-white">{draft.bot_test_mode ? 'ON' : 'OFF'}</strong>
         </p>
       </Section>
 
@@ -750,6 +776,22 @@ function EconomyTab() {
         </p>
         {field('telegram_bot_minimum_cpc_usd', 'Minimum advertiser CPC (USD)', { step: 0.00001, min: 0.005 })}
         {field('telegram_bot_platform_charge_usd', 'Platform charge / verified completion (USD)', { step: 0.00001, min: 0 })}
+      </Section>
+
+      <Section id="post-ad-pricing" title="View Post Campaigns" icon={DollarSign}>
+        <p className="text-xs leading-5 text-muted">
+          The minimum user reward is the minimum total cost per verified view minus the platform charge. Post Ad campaign creation and settlement use these same values.
+        </p>
+        {field('post_ad_minimum_cost_per_view_usd', 'Minimum total cost per verified view (USD)', { step: 0.0001, min: 0.0001 })}
+        {field('post_ad_platform_charge_per_view_usd', 'Platform charge per verified view (USD)', { step: 0.0001, min: 0 })}
+        {field('post_ad_minimum_campaign_budget_usd', 'Minimum View Post campaign budget (USD)', { step: 0.0001, min: 0.0001 })}
+        {draft.post_ad_minimum_cost_per_view_usd != null && draft.post_ad_platform_charge_per_view_usd != null && (
+          <p className="text-xs text-muted">
+            Minimum user reward: <strong className="text-white">
+              ${(draft.post_ad_minimum_cost_per_view_usd - draft.post_ad_platform_charge_per_view_usd).toFixed(4)} USD
+            </strong>
+          </p>
+        )}
       </Section>
 
       <Section id="cpx" title="CPX Research Surveys" icon={BarChart3}>
@@ -984,9 +1026,68 @@ function EconomyTab() {
         {field('telegram_mini_app_url', 'Telegram Mini App URL', { type: 'url', placeholder: 'https://your-app.example.com' })}
         {field('platform_fee_percent', 'Platform Fee (%)', { step: 0.1, min: 0, max: 100 })}
         {field('min_deposit_usd', 'Min Deposit (USD)', { step: 1 })}
+        {field('nowpayments_enabled', 'NOWPayments Enabled', { type: 'toggle' })}
+        <p className="text-xs leading-5 text-muted">
+          Enable only after NOWPAYMENTS_API_KEY and NOWPAYMENTS_IPN_SECRET are configured in the production API environment. These credentials are never displayed in Admin Settings.
+        </p>
         {field('maintenance_mode', 'Maintenance Mode', { type: 'toggle' })}
         {field('earning_ads_maintenance_mode', 'Earnings & Ads Maintenance Mode', { type: 'toggle' })}
         {field('advertising_enabled', 'Advertising Page Enabled', { type: 'toggle' })}
+      </Section>
+
+      <Section id="bot-deposit-methods" title="Bot Deposit Methods" icon={Coins}>
+        <p className="text-xs leading-5 text-muted">
+          Crypto settings apply only to deposits started in the Telegram Bot Wallet. The existing Mini App deposit minimum is unchanged. Crypto also requires the platform NOWPayments integration to be enabled and configured.
+        </p>
+        {field('bot_crypto_enabled', 'Crypto Deposits Enabled', { type: 'toggle' })}
+        {field('bot_crypto_min_deposit_usd', 'Crypto Minimum (USD)', { step: 0.01, min: 0.01 })}
+        {field('bot_crypto_max_deposit_usd', 'Crypto Maximum (USD)', { step: 0.01, min: 0.01 })}
+        <p className="text-xs leading-5 text-muted">
+          FaucetPay is settled only after server-side verification with FaucetPay. Pricing uses USDT as a USD equivalent (1 USDT ≈ 1 USD); confirm that pricing basis with your approved FaucetPay merchant account before enabling deposits.
+        </p>
+        {field('faucetpay_enabled', 'FaucetPay Deposits Enabled', { type: 'toggle' })}
+        {field('faucetpay_merchant_username', 'FaucetPay Merchant Username', { type: 'text', placeholder: 'Approved merchant username' })}
+        {field('bot_faucetpay_min_deposit_usd', 'FaucetPay Minimum (USD)', { step: 0.01, min: 0.01 })}
+        {field('bot_faucetpay_max_deposit_usd', 'FaucetPay Maximum (USD)', { step: 0.01, min: 0.01 })}
+        {field('faucetpay_pricing_currency', 'FaucetPay Pricing Currency', { type: 'text', placeholder: 'USDT' })}
+        <p className="text-xs leading-5 text-muted">
+          Configuration status: {draft.faucetpay_configuration_ready ? 'Ready' : 'Not ready'}.
+          {' '}Callback URL: {draft.faucetpay_callback_url || 'Set PUBLIC_API_URL in the API environment to display this URL.'}
+          {' '}The merchant username environment variable overrides this setting.
+        </p>
+        <p className="text-xs leading-5 text-muted">
+          Telegram Stars use Telegram-native XTR checkout. Set and verify the conversion rate before enabling; changing it affects only invoices not yet created.
+        </p>
+        {field('telegram_stars_enabled', 'Telegram Stars Deposits Enabled', { type: 'toggle' })}
+        {field('telegram_stars_per_usd', 'Telegram Stars per USD', { step: 0.0001, min: 0.0001, max: 1000000 })}
+        {field('bot_telegram_stars_min_deposit_usd', 'Telegram Stars Minimum (USD)', { step: 0.01, min: 0.01 })}
+        {field('bot_telegram_stars_max_deposit_usd', 'Telegram Stars Maximum (USD)', { step: 0.01, min: 0.01 })}
+        <p className="text-xs leading-5 text-muted">
+          TON Connect supports separate Mainnet USDT Jetton and native TON deposits. Both assets default to disabled.
+        </p>
+        {field('ton_connect_enabled', 'TON Connect Deposits Enabled', { type: 'toggle' })}
+        {field('ton_usdt_enabled', 'USDT on TON Enabled', { type: 'toggle' })}
+        {field('ton_native_enabled', 'Native TON Enabled', { type: 'toggle' })}
+        {field('ton_connect_treasury_address', 'TON Mainnet Treasury Wallet', { type: 'text', placeholder: 'Configure the FaucetX treasury wallet' })}
+        <div className="space-y-1">
+          <label className="text-xs font-bold text-muted">Official USDT Jetton Master (read-only)</label>
+          <div className="break-all rounded-xl border border-white/10 bg-card px-4 py-2.5 font-mono text-xs font-bold text-white">
+            {draft.ton_connect_usdt_jetton_master ?? 'EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs'}
+          </div>
+        </div>
+        {field('ton_connect_usdt_usd_rate', 'USDT Accounting Rate (USD per USDT)', { step: 0.0001, min: 0.00000001, max: 10 })}
+        {field('ton_connect_min_deposit_usd', 'TON Connect Minimum Deposit (USD)', { step: 0.01, min: 0.01 })}
+        {field('ton_connect_max_deposit_usd', 'TON Connect Maximum Deposit (USD)', { step: 0.01, min: 0.01 })}
+        {field('ton_connect_pending_expiry_minutes', 'Pending Order Expiry (minutes)', { step: 1, min: 15, max: 10080 })}
+        {field('ton_connect_quote_validity_minutes', 'Payment Quote Validity (minutes)', { step: 1, min: 1, max: 30 })}
+        <p className="text-xs leading-5 text-muted">
+          Configuration: {draft.ton_connect_configuration_ready ? 'Ready' : 'Not ready'}.
+          {' '}TON/USD price comes from CoinGecko with CoinPaprika fallback. Blockchain monitoring: {draft.ton_connect_monitoring_status ?? 'not configured'}.
+          {' '}Raw Mainnet transaction monitoring and Jetton wallet resolution use the server-only TONCENTER_API_KEY. Credentials are not stored in these settings.
+        </p>
+        <p className="text-xs leading-5 text-muted">
+          Keep both asset switches disabled until the treasury, official Jetton master, price APIs, verification providers, and production payment tests are confirmed. Network fees are paid separately by the wallet.
+        </p>
       </Section>
 
       <button
@@ -1626,11 +1727,20 @@ function AdminTasksTab({ adminRole }: { adminRole: string | null }) {
 
   useEffect(() => {
     void refreshSponsorContext();
-    void supabase.from('platform_settings').select('*').limit(1).single()
-      .then(({ data, error }) => {
-        if (error) showToast('error', 'Campaign pricing unavailable', error.message);
-        else if (data) setPlatformSettings(data as PlatformSettings);
+    void (async () => {
+      const session = (await supabase.auth.getSession()).data.session;
+      if (!session) throw new Error('Not authenticated');
+      const response = await fetch(apiUrl('/api/admin/settings'), {
+        headers: { Authorization: `Bearer ${session.access_token}` },
       });
+      const data = await readApiResponse(response);
+      if (!response.ok || !data.settings || typeof data.settings !== 'object') {
+        throw new Error(apiErrorMessage(data, response, 'Campaign pricing unavailable'));
+      }
+      setPlatformSettings(data.settings as PlatformSettings);
+    })().catch((error: unknown) => {
+      showToast('error', 'Campaign pricing unavailable', error instanceof Error ? error.message : 'Could not load platform settings');
+    });
   }, [refreshSponsorContext]);
 
   async function adjustSponsorFund() {

@@ -1,6 +1,7 @@
-import { useState, useEffect } from 'react';
+import { lazy, Suspense, useState, useEffect } from 'react';
 import { AuthProvider, useAuth } from './lib/auth';
 import { initTelegram } from './lib/telegram';
+import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { ToastContainer } from './components/ui/Toast';
 import { BottomNav } from './components/BottomNav';
 import { HomeScreen } from './screens/HomeScreen';
@@ -27,6 +28,17 @@ import { AdminScreen } from './screens/AdminScreen';
 import { Coins, ShieldAlert } from 'lucide-react';
 import type { AppView } from './lib/types';
 import { AnimatePresence, motion } from 'framer-motion';
+import { CryptoDepositScreen } from './screens/CryptoDepositScreen';
+import { FaucetPayDepositScreen } from './screens/FaucetPayDepositScreen';
+import { TelegramStarsDepositScreen } from './screens/TelegramStarsDepositScreen';
+import { SurfAdViewerScreen } from './screens/SurfAdViewerScreen';
+import { surfAdPublicCampaignId } from './lib/surf-ad-route';
+
+const TonConnectDepositScreen = lazy(() =>
+  import('./screens/TonConnectDepositScreen').then(({ TonConnectDepositScreen }) => ({
+    default: TonConnectDepositScreen,
+  }))
+);
 
 function AppContent() {
   const { profile, loading, settings, authError, isInTelegram } = useAuth();
@@ -34,6 +46,7 @@ function AppContent() {
     const requestedView = new URLSearchParams(window.location.search).get('view');
     if (requestedView === 'post-ad') return 'advertiser';
     if (requestedView === 'view-post') return 'view-post';
+    if (requestedView === 'surf-ad') return 'surf-ad';
     return 'home';
   });
 
@@ -47,9 +60,26 @@ function AppContent() {
     initTelegram();
   }, []);
 
+  const cryptoDepositPathMarker = '/ad-deposit/crypto-deposit/';
+  const cryptoDepositPathIndex = window.location.pathname.lastIndexOf(cryptoDepositPathMarker);
+  const isCryptoDepositPath = cryptoDepositPathIndex >= 0;
+  const faucetPayDepositPathMarker = '/ad-deposit/faucetpay/';
+  const faucetPayDepositPathIndex = window.location.pathname.lastIndexOf(faucetPayDepositPathMarker);
+  const isFaucetPayDepositPath = faucetPayDepositPathIndex >= 0;
+  const telegramStarsDepositPathMarker = '/ad-deposit/telegram-stars/';
+  const telegramStarsDepositPathIndex = window.location.pathname.lastIndexOf(telegramStarsDepositPathMarker);
+  const isTelegramStarsDepositPath = telegramStarsDepositPathIndex >= 0;
+  const tonConnectDepositPathMarker = '/ad-deposit/ton-connect/';
+  const tonConnectDepositPathIndex = window.location.pathname.lastIndexOf(tonConnectDepositPathMarker);
+  const isTonConnectDepositPath = tonConnectDepositPathIndex >= 0;
+
   if (loading) {
     return (
-      <div className="min-h-screen min-h-[100dvh] flex items-center justify-center bg-ink">
+      <div
+        role="status"
+        aria-live="polite"
+        className="min-h-screen min-h-[100dvh] flex flex-col items-center justify-center gap-4 bg-ink text-white"
+      >
         <motion.div
           animate={{ scale: [0.9, 1.1, 0.9] }}
           transition={{ duration: 2, repeat: Infinity, ease: "easeInOut" }}
@@ -61,18 +91,94 @@ function AppContent() {
             className="h-full w-full rounded-full object-cover"
           />
         </motion.div>
+        <p className="text-sm text-white/65">Loading your account…</p>
       </div>
     );
   }
 
-  if (!profile) {
-    const headline = isInTelegram && authError
-      ? 'Authentication Failed'
-      : 'Open in Telegram';
+  if (isCryptoDepositPath) {
+    const rawReferenceId = window.location.pathname
+      .slice(cryptoDepositPathIndex + cryptoDepositPathMarker.length)
+      .replace(/\/+$/, '');
+    let referenceId = rawReferenceId;
+    try {
+      referenceId = decodeURIComponent(rawReferenceId);
+    } catch {
+      referenceId = '';
+    }
+    return <CryptoDepositScreen referenceId={referenceId} />;
+  }
+  if (isFaucetPayDepositPath) {
+    const rawReferenceId = window.location.pathname
+      .slice(faucetPayDepositPathIndex + faucetPayDepositPathMarker.length)
+      .replace(/\/+$/, '');
+    let referenceId = rawReferenceId;
+    try {
+      referenceId = decodeURIComponent(rawReferenceId);
+    } catch {
+      referenceId = '';
+    }
+    return <FaucetPayDepositScreen referenceId={referenceId} />;
+  }
+  if (isTelegramStarsDepositPath) {
+    const rawReferenceId = window.location.pathname
+      .slice(telegramStarsDepositPathIndex + telegramStarsDepositPathMarker.length)
+      .replace(/\/+$/, '');
+    let referenceId = rawReferenceId;
+    try {
+      referenceId = decodeURIComponent(rawReferenceId);
+    } catch {
+      referenceId = '';
+    }
+    return <TelegramStarsDepositScreen referenceId={referenceId} />;
+  }
+  if (isTonConnectDepositPath) {
+    const rawReferenceId = window.location.pathname
+      .slice(tonConnectDepositPathIndex + tonConnectDepositPathMarker.length)
+      .replace(/\/+$/, '');
+    let referenceId = rawReferenceId;
+    try {
+      referenceId = decodeURIComponent(rawReferenceId);
+    } catch {
+      referenceId = '';
+    }
+    return (
+      <AppErrorBoundary
+        fallback={
+          <>
+            <h1 className="text-xl font-bold">TON Connect deposit unavailable</h1>
+            <p className="max-w-sm text-sm text-white/65">
+              This deposit page could not load. The rest of FaucetX is unaffected.
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="rounded-xl bg-btn px-6 py-3 font-bold text-white"
+            >
+              Reload deposit page
+            </button>
+          </>
+        }
+      >
+        <Suspense
+          fallback={
+            <main role="status" className="flex min-h-screen items-center justify-center bg-ink text-white">
+              Loading TON Connect deposit…
+            </main>
+          }
+        >
+          <TonConnectDepositScreen referenceId={referenceId} />
+        </Suspense>
+      </AppErrorBoundary>
+    );
+  }
 
-    const body = isInTelegram && authError
-      ? authError
-      : 'Please open this app through Telegram to start earning FCX coins.';
+  if (!profile) {
+    const headline = authError
+      ? 'Unable to start FaucetX'
+      : 'Open in Telegram';
+    const body = authError ??
+      'Please open this app through Telegram to start earning FCX coins.';
 
     return (
       <div className="min-h-screen flex flex-col items-center justify-center gap-6 px-4 bg-app">
@@ -83,7 +189,7 @@ function AppContent() {
           <h1 className="text-2xl font-bold text-white mb-2 tracking-tight">{headline}</h1>
           <p className="text-sm text-muted max-w-xs">{body}</p>
         </div>
-        {isInTelegram && authError && (
+        {authError && (
           <button
             onClick={() => window.location.reload()}
             className="mt-4 rounded-xl bg-btn px-8 py-3 font-bold text-white transition-all active:scale-95"
@@ -162,6 +268,15 @@ function AppContent() {
 }
 
 export default function App() {
+  useEffect(() => {
+    console.info('[FaucetX] React app committed to the DOM.');
+  }, []);
+
+  const publicCampaignId = surfAdPublicCampaignId(window.location.pathname);
+  if (publicCampaignId !== null) {
+    return <SurfAdViewerScreen publicCampaignId={publicCampaignId} />;
+  }
+
   return (
     <AuthProvider>
       <AppContent />

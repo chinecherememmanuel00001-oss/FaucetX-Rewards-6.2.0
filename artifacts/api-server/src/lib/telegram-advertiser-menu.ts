@@ -58,6 +58,15 @@ export function telegramMyAdsMenu(): TelegramAdvertiserMenu {
   );
 }
 
+export function telegramMyPostAdsEmpty(): TelegramAdvertiserMenu {
+  return menu(
+    "<b>📄 My Post Ads</b>\n\n" +
+      "<i>Your Post Ad campaigns will appear here after you submit them.</i>\n\n" +
+      "You currently have no Post Ad campaigns.",
+    MY_ADS_KEYBOARD,
+  );
+}
+
 export function telegramMyAdsComingSoon(category: string): TelegramAdvertiserMenu {
   return menu(
     `<b>🚧 My ${category} Ads — Coming Soon</b>\n\n` +
@@ -121,11 +130,22 @@ export function telegramAdvertiserMenu(
       return menu(
         "<b>📄 Post Ad Advertising</b>\n\n" +
           "<i>Promote an original public post and reward users for verified views.</i>\n\n" +
-          "Create a Post Ad in FaucetX. Your campaign remains pending review until an administrator approves it.",
+          "Create and submit your campaign here in Telegram. It remains pending review and hidden from users until an administrator approves it.",
         [[BACK_TO_NEW_AD_BUTTON], [HOME_BUTTON]],
       );
     case "💻 New Surf Ad":
-      return comingSoon("Surf");
+      return menu(
+        "<b>💻 New Surf Ad</b>\n\n" +
+          "<i>Create a website campaign through this Telegram conversation. Choose Iframe or New Tab, configure the reward and targeting, then submit it for administrator approval.</i>\n\n" +
+          "Pending campaigns are not shown to earners.",
+        [[BACK_TO_NEW_AD_BUTTON], [HOME_BUTTON]],
+      );
+    case "🖥️ My Surf Ads":
+      return menu(
+        "<b>🖥️ My Surf Ads</b>\n\n" +
+          "<i>View campaign status, completions, remaining budget, and available management actions here in Telegram.</i>",
+        [[HOME_BUTTON]],
+      );
     case "🎥 New Video Ad":
       return comingSoon("Video");
     case "👨‍💻 New Micro Ad":

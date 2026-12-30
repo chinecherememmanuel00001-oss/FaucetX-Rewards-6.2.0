@@ -3,6 +3,58 @@ const BASE_URL = `https://api.telegram.org/bot${BOT_TOKEN}`;
 
 type InlineKeyboardMarkup = { inline_keyboard: Array<Array<Record<string, unknown>>> };
 type ReplyKeyboardMarkup = { keyboard: string[][]; resize_keyboard: true; is_persistent: true };
+export type TelegramMessageOptions = {
+  replyMarkup?: InlineKeyboardMarkup | ReplyKeyboardMarkup;
+};
+
+export async function createTelegramStarsInvoiceLink(
+  body: Record<string, unknown>,
+): Promise<string> {
+  if (!BOT_TOKEN) throw new Error("Telegram bot is not configured.");
+  const response = await fetch(`${BASE_URL}/createInvoiceLink`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(8_000),
+  });
+  const payload = await response.json().catch(() => null) as {
+    ok?: boolean;
+    result?: unknown;
+    description?: string;
+  } | null;
+  if (!response.ok || payload?.ok !== true || typeof payload.result !== "string") {
+    throw new Error(
+      typeof payload?.description === "string"
+        ? payload.description.slice(0, 300)
+        : "Telegram could not create the Stars invoice link.",
+    );
+  }
+  return payload.result;
+}
+
+export async function answerTelegramPreCheckoutQuery(
+  queryId: string,
+  ok: boolean,
+  errorMessage?: string,
+): Promise<boolean> {
+  if (!BOT_TOKEN) return false;
+  try {
+    const response = await fetch(`${BASE_URL}/answerPreCheckoutQuery`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pre_checkout_query_id: queryId,
+        ok,
+        ...(ok || !errorMessage ? {} : { error_message: errorMessage.slice(0, 200) }),
+      }),
+      signal: AbortSignal.timeout(3_000),
+    });
+    const payload = await response.json().catch(() => null) as { ok?: boolean } | null;
+    return response.ok && payload?.ok === true;
+  } catch {
+    return false;
+  }
+}
 
 async function telegramRequest<T>(method: string, body: Record<string, unknown>): Promise<T | null> {
   if (!BOT_TOKEN) {
@@ -30,7 +82,7 @@ async function telegramRequest<T>(method: string, body: Record<string, unknown>)
 export async function sendTelegramMessage(
   chatId: number | string,
   text: string,
-  options: { replyMarkup?: InlineKeyboardMarkup | ReplyKeyboardMarkup } = {},
+  options: TelegramMessageOptions = {},
 ): Promise<boolean> {
   return (await telegramRequest("sendMessage", {
     chat_id: chatId,
@@ -97,7 +149,7 @@ export async function sendTelegramCampaignMessage(
 export async function sendTelegramMessageWithId(
   chatId: number | string,
   text: string,
-  options: { replyMarkup?: InlineKeyboardMarkup | ReplyKeyboardMarkup } = {},
+  options: TelegramMessageOptions = {},
 ): Promise<{ message_id: number } | null> {
   return await telegramRequest<{ message_id: number }>("sendMessage", {
     chat_id: chatId,
@@ -106,6 +158,97 @@ export async function sendTelegramMessageWithId(
     disable_web_page_preview: true,
     ...(options.replyMarkup ? { reply_markup: options.replyMarkup } : {}),
   });
+}
+
+export async function sendTelegramCampaignMessageWithId(
+  chatId: number | string,
+  text: string,
+  options: TelegramMessageOptions = {},
+): Promise<{ message_id: number }> {
+  const action = "sendMessage";
+  if (!BOT_TOKEN) {
+    throw Object.assign(new Error("Telegram bot is not configured."), {
+      stage: "telegram_message_delivery",
+      action,
+    });
+  }
+  let response: Response;
+  try {
+    response = await fetch(`${BASE_URL}/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text,
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+        ...(options.replyMarkup ? { reply_markup: options.replyMarkup } : {}),
+      }),
+      signal: AbortSignal.timeout(8_000),
+    });
+  } catch {
+    throw Object.assign(new Error("Telegram API request failed."), {
+      stage: "telegram_message_delivery",
+      action,
+    });
+  }
+  const payload = await response.json().catch(() => null) as {
+    ok?: boolean;
+    result?: { message_id?: number };
+    description?: string;
+  } | null;
+  if (!response.ok || payload?.ok !== true ||
+      !Number.isSafeInteger(payload.result?.message_id)) {
+    const description = typeof payload?.description === "string"
+      ? payload.description.slice(0, 500)
+      : undefined;
+    throw Object.assign(
+      new Error(description ?? `Telegram API request failed (${response.status}).`),
+      {
+        status: response.status,
+        stage: "telegram_message_delivery",
+        action,
+        ...(description ? { telegram_description: description } : {}),
+      },
+    );
+  }
+  return { message_id: payload.result!.message_id! };
+}
+
+export async function deleteTelegramMessage(
+  chatId: number | string,
+  messageId: number,
+): Promise<{ success: boolean; errorDescription?: string }> {
+  if (!BOT_TOKEN) return { success: false, errorDescription: "Telegram bot is not configured." };
+  if (!Number.isSafeInteger(messageId) || messageId <= 0) {
+    return { success: false, errorDescription: "Invalid Telegram message ID." };
+  }
+  try {
+    const response = await fetch(`${BASE_URL}/deleteMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, message_id: messageId }),
+      signal: AbortSignal.timeout(4_000),
+    });
+    const payload = await response.json().catch(() => null) as {
+      ok?: boolean;
+      result?: boolean;
+      description?: string;
+    } | null;
+    const success = response.ok && payload?.ok === true && payload.result === true;
+    if (success) return { success: true };
+    return {
+      success: false,
+      errorDescription: typeof payload?.description === "string"
+        ? payload.description.slice(0, 300)
+        : `Telegram returned HTTP ${response.status}.`,
+    };
+  } catch (error) {
+    return {
+      success: false,
+      errorDescription: error instanceof Error ? error.message.slice(0, 300) : "Telegram request failed.",
+    };
+  }
 }
 
 export async function sendTelegramPhoto(
@@ -136,6 +279,20 @@ export async function editTelegramMessage(
     parse_mode: "HTML",
     disable_web_page_preview: true,
     reply_markup: replyMarkup,
+  })) !== null;
+}
+
+export async function editTelegramMessageText(
+  chatId: number | string,
+  messageId: number,
+  text: string,
+): Promise<boolean> {
+  return (await telegramRequest("editMessageText", {
+    chat_id: chatId,
+    message_id: messageId,
+    text,
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
   })) !== null;
 }
 

@@ -449,6 +449,9 @@ export interface PostAdCampaign {
   remaining_views: number;
   ends_at: string | null;
   view_seconds: number;
+  user_reward_usd?: number | null;
+  advertiser_cost_per_view_usd?: number | null;
+  platform_charge_per_view_usd?: number | null;
 }
 
 export interface PostAdViewSession extends PostAdCampaign {
@@ -527,6 +530,34 @@ export interface PlatformSettings {
   mining_boost_reward: number;
   nowpayments_enabled: boolean;
   min_deposit_usd: number;
+  bot_crypto_enabled?: boolean;
+  bot_crypto_min_deposit_usd?: number;
+  bot_crypto_max_deposit_usd?: number;
+  faucetpay_enabled?: boolean;
+  faucetpay_merchant_username?: string | null;
+  faucetpay_pricing_currency?: string;
+  faucetpay_configuration_ready?: boolean;
+  faucetpay_callback_url?: string | null;
+  bot_faucetpay_min_deposit_usd?: number;
+  bot_faucetpay_max_deposit_usd?: number;
+  bot_card_min_deposit_usd?: number;
+  telegram_stars_enabled?: boolean;
+  telegram_stars_per_usd?: number | null;
+  bot_telegram_stars_min_deposit_usd?: number;
+  bot_telegram_stars_max_deposit_usd?: number;
+  bot_ton_connect_min_deposit_usd?: number;
+  ton_connect_enabled?: boolean;
+  ton_usdt_enabled?: boolean;
+  ton_native_enabled?: boolean;
+  ton_connect_min_deposit_usd?: number;
+  ton_connect_max_deposit_usd?: number;
+  ton_connect_pending_expiry_minutes?: number;
+  ton_connect_quote_validity_minutes?: number;
+  ton_connect_usdt_usd_rate?: number;
+  ton_connect_treasury_address?: string | null;
+  ton_connect_configuration_ready?: boolean;
+  ton_connect_monitoring_status?: string;
+  ton_connect_usdt_jetton_master?: string;
   platform_fee_percent: number;
   telegram_channel_global_cpc_usd: number;
   telegram_channel_user_reward_usd: number;
@@ -539,12 +570,16 @@ export interface PlatformSettings {
   telegram_channel_default_retention_hours: number;
   minimum_campaign_budget_usd: number;
   bot_admin_mode: boolean;
+  bot_test_mode: boolean;
   telegram_channel_min_budget_usd: number;
   telegram_channel_max_budget_usd: number;
   telegram_channel_min_participants: number;
   telegram_channel_max_participants: number;
   telegram_channel_min_retention_hours: number;
   telegram_channel_max_retention_hours: number;
+  post_ad_minimum_cost_per_view_usd?: number;
+  post_ad_platform_charge_per_view_usd?: number;
+  post_ad_minimum_campaign_budget_usd?: number;
   maintenance_mode: boolean;
   earning_ads_maintenance_mode: boolean;
   advertising_enabled: boolean;
@@ -808,6 +843,7 @@ export type AppView =
   | 'tasks'
   | 'earn-tasks'
   | 'view-post'
+  | 'surf-ad'
   | 'surveys'
   | 'games'
   | 'offerwalls'

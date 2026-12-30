@@ -58,6 +58,30 @@ export function parseTelegramAdvertiserCallback(value: string): TelegramAdvertis
   return null;
 }
 
+export type TelegramPostAdWizardCallback = {
+  wizardId: string;
+  version: number;
+  action: "submit" | "edit" | "back" | "cancel" | "resume";
+};
+
+export function parseTelegramPostAdWizardCallback(
+  value: string,
+): TelegramPostAdWizardCallback | null {
+  const match = /^paw:([0-9a-f]{8}-[0-9a-f-]{27}):([0-9]{1,10}):(submit|edit|back|cancel|resume)$/i.exec(value);
+  if (!match) return null;
+  const version = Number(match[2]);
+  if (!Number.isSafeInteger(version)) return null;
+  return {
+    wizardId: match[1]!,
+    version,
+    action: match[3] as TelegramPostAdWizardCallback["action"],
+  };
+}
+
+export function telegramPostAdResumeDraftCallback(wizardId: string, version: number): string {
+  return `paw:${wizardId}:${version}:resume`;
+}
+
 export function skippedTelegramAdvertiserDraft(step: string, draft: JsonRecord): JsonRecord | null {
   if (step === "retention_hours") {
     return { ...draft, retention_required: false, retention_hours: null };

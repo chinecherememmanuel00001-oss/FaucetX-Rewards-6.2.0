@@ -2,6 +2,7 @@ import { Router } from "express";
 import { createClient } from "@supabase/supabase-js";
 import {
   answerTelegramCallback,
+  answerTelegramPreCheckoutQuery,
   editTelegramMessage,
   sendTelegramMessage,
 } from "../lib/telegram-bot.js";
@@ -19,9 +20,67 @@ import {
 } from "../lib/telegram-feature-access.js";
 import {
   telegramBotAdminMenu,
-  telegramBotAdminModeEnabled,
+  telegramBotAdminState,
   telegramBotUserReplyKeyboard,
 } from "../lib/telegram-bot-admin-mode.js";
+import {
+  loadTelegramWalletOverview,
+  telegramDepositInlineKeyboard,
+  telegramDepositPrompt,
+  telegramWalletDepositCallbackReply,
+  telegramWalletOverviewText,
+  telegramWalletReplyKeyboard,
+  type TelegramWalletReader,
+} from "../lib/telegram-wallet.js";
+import {
+  parseTelegramCryptoDepositAmount,
+  telegramCryptoCancelKeyboard,
+  telegramCryptoInvoiceKeyboard,
+  telegramCryptoInvoiceMessage,
+  telegramCryptoPendingKeyboard,
+  telegramCryptoPendingMessage,
+  telegramCryptoStaleKeyboard,
+  telegramCryptoStaleMessage,
+} from "../lib/telegram-crypto-deposit.js";
+import {
+  parseTelegramFaucetPayDepositAmount,
+  telegramFaucetPayAmountPrompt,
+  telegramFaucetPayCancelKeyboard,
+  telegramFaucetPayConfirmKeyboard,
+  telegramFaucetPayDepositMessage,
+  telegramFaucetPayPendingKeyboard,
+  telegramFaucetPayPendingMessage,
+} from "../lib/telegram-faucetpay-deposit.js";
+import { faucetPayMerchantUsername } from "../lib/faucetpay.js";
+import {
+  parseTelegramStarsDepositAmount,
+  telegramStarsDepositAmountPrompt,
+  telegramStarsCancelKeyboard,
+  telegramStarsConfirmKeyboard,
+  telegramStarsCreatedMessage,
+  telegramStarsPendingKeyboard,
+  telegramStarsPendingMessage,
+} from "../lib/telegram-stars-deposit.js";
+import {
+  parseTelegramTonConnectDepositAmount,
+  telegramTonConnectDepositAmountPrompt,
+  telegramTonConnectDepositCancelKeyboard,
+  telegramTonConnectDepositKeyboard,
+  telegramTonConnectDepositMessage,
+} from "../lib/telegram-ton-connect-deposit.js";
+import {
+  TELEGRAM_CRYPTO_PAYMENT_LIFETIME_MS,
+  reconcileTelegramCryptoDeposit,
+  telegramCryptoDepositInvoiceCreatedAt,
+  type TelegramCryptoDepositRecoveryRecord,
+} from "../lib/telegram-crypto-deposit-recovery.js";
+import {
+  checkTelegramCryptoDepositConfiguration,
+  safeTelegramCryptoDiagnosticMessage,
+  TelegramCryptoDepositConfigurationError,
+  telegramCryptoDepositConfigurationMessage,
+  telegramCryptoDepositRpcDiagnostics,
+} from "../lib/telegram-crypto-deposit-diagnostics.js";
 import {
   newTelegramCampaignRequestId,
   safeTelegramCampaignDiagnosticLog,
@@ -50,6 +109,16 @@ import {
   startTelegramPostAdBrowse,
   telegramPostAdEntryAction,
 } from "../lib/telegram-post-ad.js";
+import {
+  handleTelegramPostAdWizardCallback,
+  handleTelegramPostAdWizardMessage,
+  logTelegramPostAdFailure,
+  telegramPostAdUnexpectedFailureMessage,
+} from "../lib/telegram-post-ad-wizard.js";
+import {
+  handleTelegramSurfAdCallback,
+  handleTelegramSurfAdMessage,
+} from "../lib/telegram-surf-ad-bot.js";
 
 const router = Router();
 const supabaseUrl = process.env["SUPABASE_URL"] ?? process.env["VITE_SUPABASE_URL"];
@@ -103,12 +172,27 @@ type TelegramMessage = {
   caption?: string;
   photo?: Array<{ file_id: string; file_size?: number }>;
   forward_origin?: TelegramForwardOrigin;
+  successful_payment?: {
+    currency: string;
+    total_amount: number;
+    invoice_payload: string;
+    telegram_payment_charge_id: string;
+    provider_payment_charge_id?: string;
+  };
 };
 type TelegramCallback = { id: string; from: TelegramUser; data?: string; message?: TelegramMessage };
+type TelegramPreCheckoutQuery = {
+  id: string;
+  from: TelegramUser;
+  currency: string;
+  total_amount: number;
+  invoice_payload: string;
+};
 type TelegramUpdate = {
   update_id?: number;
   message?: TelegramMessage;
   callback_query?: TelegramCallback;
+  pre_checkout_query?: TelegramPreCheckoutQuery;
   message_reaction?: unknown;
 };
 
@@ -307,6 +391,1270 @@ async function balanceText(telegramId: number): Promise<string> {
     `🕒 Last updated: <b>${formatDate(profile.updated_at)}</b>`;
 }
 
+function telegramWalletReader(): TelegramWalletReader {
+  const client = supabase;
+  if (!client) throw new Error("Supabase server configuration is missing");
+  return {
+    async findProfileByTelegramId(telegramId) {
+      const { data, error } = await client
+        .from("profiles")
+        .select("id, earned_balance, promotional_balance")
+        .eq("telegram_id", telegramId)
+        .maybeSingle();
+      if (error) {
+        console.error("telegram_wallet_profile_query_failed", { code: error.code ?? null });
+        throw new Error("Unable to load Telegram wallet profile.");
+      }
+      if (!data) return null;
+      return {
+        id: data.id,
+        earned_balance: data.earned_balance,
+        promotional_balance: data.promotional_balance,
+      };
+    },
+    async readFcxUsdRate() {
+      const { data, error } = await client
+        .from("platform_settings")
+        .select("exchange_rate_fcx_usd")
+        .eq("id", 1)
+        .maybeSingle();
+      if (error) {
+        console.error("telegram_wallet_exchange_rate_query_failed", { code: error.code ?? null });
+        throw new Error("Unable to load the FCX conversion rate.");
+      }
+      return data?.exchange_rate_fcx_usd ?? null;
+    },
+    async readAdvertisingBalance(profileId) {
+      const { data, error } = await client
+        .from("advertisers")
+        .select("wallet_balance")
+        .eq("user_id", profileId)
+        .maybeSingle();
+      if (error) {
+        console.error("telegram_wallet_advertising_balance_query_failed", { code: error.code ?? null });
+        throw new Error("Unable to load advertising balance.");
+      }
+      if (!data) return null;
+      if (data.wallet_balance === null || data.wallet_balance === undefined) {
+        console.error("telegram_wallet_advertising_balance_missing", { profileId });
+        throw new Error("Advertising balance is missing.");
+      }
+      return data.wallet_balance;
+    },
+  };
+}
+
+async function showTelegramWallet(chatId: number, telegramId: number): Promise<void> {
+  let text: string;
+  try {
+    text = telegramWalletOverviewText(
+      await loadTelegramWalletOverview(telegramId, telegramWalletReader()),
+    );
+  } catch {
+    console.error("telegram_wallet_overview_unavailable", { telegramId });
+    text = "Your wallet is temporarily unavailable. Please try again later.";
+  }
+  await sendTelegramMessage(chatId, text, { replyMarkup: telegramWalletReplyKeyboard });
+}
+
+async function sendTelegramWalletDepositCallback(
+  chatId: number,
+  telegramId: number,
+  callbackData: string,
+): Promise<void> {
+  let response: Awaited<ReturnType<typeof telegramWalletDepositCallbackReply>>;
+  try {
+    response = await telegramWalletDepositCallbackReply(
+      telegramId,
+      callbackData,
+      telegramWalletReader(),
+    );
+  } catch {
+    console.error("telegram_wallet_deposit_callback_unavailable", { telegramId });
+    response = { handled: true, text: "This deposit option is temporarily unavailable. Please try again later." };
+  }
+  if (!response.handled) return;
+  if ("action" in response && response.action === "start_crypto_deposit") {
+    try {
+      await startTelegramCryptoDeposit(chatId, telegramId);
+    } catch (error) {
+      logger.error(
+        {
+          error: safeTelegramCryptoDiagnosticMessage(error instanceof Error ? error.message : null) ?? "unknown",
+        },
+        "Telegram Crypto deposit entry could not be started",
+      );
+      if (!await sendTelegramMessage(
+        chatId,
+        error instanceof TelegramCryptoDepositConfigurationError
+          ? error.message
+          : "Crypto deposits could not be started because the deposit service is unavailable. Please try again later.",
+      )) throw new Error("Could not send Crypto deposit availability message to Telegram");
+    }
+    return;
+  }
+  if ("action" in response && response.action === "start_faucetpay_deposit") {
+    try {
+      await startTelegramFaucetPayDeposit(chatId, telegramId);
+    } catch (error) {
+      logger.error(
+        { error: error instanceof Error ? error.message : "unknown" },
+        "Telegram FaucetPay deposit entry could not be started",
+      );
+      if (!await sendTelegramMessage(
+        chatId,
+        "FaucetPay deposits are temporarily unavailable. Please try again later.",
+      )) throw new Error("Could not send FaucetPay deposit availability message to Telegram");
+    }
+    return;
+  }
+  if ("action" in response && response.action === "start_telegram_stars_deposit") {
+    try {
+      await startTelegramStarsDeposit(chatId, telegramId);
+    } catch (error) {
+      logger.error(
+        { error: error instanceof Error ? error.message : "unknown" },
+        "Telegram Stars deposit entry could not be started",
+      );
+      if (!await sendTelegramMessage(
+        chatId,
+        "Telegram Stars deposits are temporarily unavailable. Please try again later.",
+      )) throw new Error("Could not send Telegram Stars availability message");
+    }
+    return;
+  }
+  if ("action" in response && response.action === "start_ton_connect_deposit") {
+    try {
+      await startTelegramTonConnectDeposit(chatId, telegramId);
+    } catch (error) {
+      logger.error(
+        { error: error instanceof Error ? error.message : "unknown" },
+        "Telegram TON Connect deposit entry could not be started",
+      );
+      if (!await sendTelegramMessage(
+        chatId,
+        "TON Connect deposits are temporarily unavailable. Please try again later.",
+      )) throw new Error("Could not send TON Connect availability message");
+    }
+    return;
+  }
+  if ("text" in response) await sendTelegramMessage(chatId, response.text);
+}
+
+async function telegramFaucetPayDepositSettings(
+  requireEnabled = true,
+  requireMerchant = true,
+) {
+  if (!supabase) throw new Error("Supabase server configuration is unavailable");
+  const { data, error } = await supabase
+    .from("platform_settings")
+    .select("faucetpay_enabled,faucetpay_merchant_username,faucetpay_pricing_currency,bot_faucetpay_min_deposit_usd,bot_faucetpay_max_deposit_usd,telegram_mini_app_url")
+    .eq("id", 1)
+    .maybeSingle();
+  if (error || !data) throw new Error("FaucetPay deposit settings are unavailable");
+  if (requireEnabled && data.faucetpay_enabled !== true) throw new Error("FaucetPay deposits are disabled");
+  if (requireMerchant && !faucetPayMerchantUsername(
+    process.env["FAUCETPAY_MERCHANT_USERNAME"] || data.faucetpay_merchant_username,
+  )) throw new Error("FaucetPay merchant username is not configured");
+  if (data.faucetpay_pricing_currency !== "USDT") {
+    throw new Error("FaucetPay pricing currency must be USDT");
+  }
+  const minimum = Number(data.bot_faucetpay_min_deposit_usd);
+  const maximum = Number(data.bot_faucetpay_max_deposit_usd);
+  if (!Number.isFinite(minimum) || minimum <= 0 ||
+      !Number.isFinite(maximum) || maximum < minimum) {
+    throw new Error("FaucetPay deposit limits are invalid");
+  }
+  let miniAppUrl: URL;
+  try {
+    miniAppUrl = new URL(String(data.telegram_mini_app_url));
+  } catch {
+    throw new Error("Telegram Mini App URL is not configured");
+  }
+  if (miniAppUrl.protocol !== "https:" || miniAppUrl.username || miniAppUrl.password) {
+    throw new Error("Telegram Mini App URL must use HTTPS");
+  }
+  return { minimum, maximum, miniAppUrl: miniAppUrl.toString() };
+}
+
+async function sendTelegramFaucetPayPending(
+  chatId: number,
+  depositId: string,
+  amount: number,
+  numericReference: string,
+): Promise<void> {
+  const settings = await telegramFaucetPayDepositSettings(false, false);
+  const sent = await sendTelegramMessage(
+    chatId,
+    telegramFaucetPayPendingMessage(amount, numericReference),
+    { replyMarkup: telegramFaucetPayPendingKeyboard(depositId, settings.miniAppUrl) },
+  );
+  if (!sent) throw new Error("Could not send pending FaucetPay deposit details to Telegram");
+}
+
+async function startTelegramFaucetPayDeposit(
+  chatId: number,
+  telegramId: number,
+): Promise<void> {
+  if (!supabase) throw new Error("Supabase server configuration is unavailable");
+  const { data, error } = await supabase.rpc("begin_telegram_faucetpay_deposit", {
+    p_telegram_id: telegramId,
+  });
+  if (error || !data || typeof data !== "object") {
+    logger.error(
+      { rpc_function: "begin_telegram_faucetpay_deposit", rpc_error_code: error?.code ?? null },
+      "Telegram FaucetPay deposit amount-session RPC failed",
+    );
+    throw new Error("Unable to prepare FaucetPay deposit");
+  }
+  const result = data as Record<string, unknown>;
+  if (result["success"] !== true) {
+    const message = result["code"] === "advertiser_unavailable"
+      ? "An active advertiser account is required to receive Advertising Balance funds."
+      : "FaucetPay deposits could not be started. Please contact FaucetX support.";
+    if (!await sendTelegramMessage(chatId, message)) {
+      throw new Error("Could not send FaucetPay deposit response to Telegram");
+    }
+    return;
+  }
+  if (result["code"] === "pending_exists") {
+    if (
+      typeof result["deposit_id"] !== "string" ||
+      typeof result["numeric_reference"] !== "string" ||
+      !/^\d{8,10}$/.test(result["numeric_reference"])
+    ) throw new Error("Saved FaucetPay deposit details are invalid");
+    await sendTelegramFaucetPayPending(
+      chatId,
+      result["deposit_id"],
+      Number(result["amount_usd"]),
+      result["numeric_reference"],
+    );
+    return;
+  }
+  if (result["code"] !== "amount_session_started") {
+    throw new Error("FaucetPay deposit amount session could not be started");
+  }
+  let settings: Awaited<ReturnType<typeof telegramFaucetPayDepositSettings>>;
+  try {
+    settings = await telegramFaucetPayDepositSettings();
+  } catch (configurationError) {
+    const { error: cancelError } = await supabase.rpc(
+      "cancel_telegram_faucetpay_deposit_session",
+      { p_telegram_id: telegramId },
+    );
+    if (cancelError) logger.error({ rpc_error_code: cancelError.code }, "Could not cancel unusable FaucetPay amount session");
+    throw configurationError;
+  }
+  const minimum = Number(result["minimum_usd"]);
+  const maximum = Number(result["maximum_usd"]);
+  if (minimum !== settings.minimum || maximum !== settings.maximum) {
+    throw new Error("FaucetPay deposit limits changed while starting the deposit");
+  }
+  if (!await sendTelegramMessage(
+    chatId,
+    telegramFaucetPayAmountPrompt(minimum, maximum),
+    { replyMarkup: telegramFaucetPayCancelKeyboard() },
+  )) throw new Error("Could not send FaucetPay amount prompt to Telegram");
+}
+
+async function handleTelegramFaucetPayDepositCallback(
+  chatId: number,
+  telegramId: number,
+  callbackData: string,
+): Promise<boolean> {
+  if (!supabase) throw new Error("Supabase server configuration is unavailable");
+  if (callbackData === "wallet_faucetpay_cancel") {
+    const { error } = await supabase.rpc("cancel_telegram_faucetpay_deposit_session", {
+      p_telegram_id: telegramId,
+    });
+    if (error) throw new Error("Could not cancel FaucetPay amount entry");
+    if (!await sendTelegramMessage(chatId, "FaucetPay deposit amount entry cancelled.")) {
+      throw new Error("Could not send cancellation confirmation to Telegram");
+    }
+    return true;
+  }
+  const match = /^wallet_faucetpay_new:([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i.exec(callbackData);
+  if (!match) return false;
+  await telegramFaucetPayDepositSettings();
+  const { data, error } = await supabase.rpc("restart_telegram_faucetpay_deposit", {
+    p_telegram_id: telegramId,
+    p_deposit_id: match[1],
+  });
+  if (error || !data || typeof data !== "object") {
+    throw new Error("Could not start a new FaucetPay deposit");
+  }
+  const result = data as Record<string, unknown>;
+  if (result["success"] !== true) {
+    const message = result["code"] === "already_completed"
+      ? "This FaucetPay deposit is already completed. Open Deposit to review the latest request."
+      : result["code"] === "deposit_not_found"
+        ? "This FaucetPay deposit is not available for your account."
+        : "A new FaucetPay deposit could not be started. Please try again.";
+    if (!await sendTelegramMessage(chatId, message)) {
+      throw new Error("Could not send FaucetPay restart result to Telegram");
+    }
+    return true;
+  }
+  const minimum = Number(result["minimum_usd"]);
+  const maximum = Number(result["maximum_usd"]);
+  if (!Number.isFinite(minimum) || minimum <= 0 ||
+      !Number.isFinite(maximum) || maximum < minimum) {
+    throw new Error("FaucetPay deposit limits are invalid");
+  }
+  if (!await sendTelegramMessage(
+    chatId,
+    telegramFaucetPayAmountPrompt(minimum, maximum),
+    { replyMarkup: telegramFaucetPayCancelKeyboard() },
+  )) throw new Error("Could not send FaucetPay amount prompt to Telegram");
+  return true;
+}
+
+async function handleTelegramFaucetPayDepositAmount(
+  chatId: number,
+  telegramId: number,
+  messageText: string,
+): Promise<boolean> {
+  if (!supabase) throw new Error("Supabase server configuration is unavailable");
+  const { data: sessionData, error: sessionError } = await supabase.rpc(
+    "get_telegram_faucetpay_deposit_session",
+    { p_telegram_id: telegramId },
+  );
+  if (sessionError || !sessionData || typeof sessionData !== "object") {
+    throw new Error("Could not verify FaucetPay deposit amount conversation");
+  }
+  const session = sessionData as Record<string, unknown>;
+  if (session["success"] !== true || session["awaiting_amount"] !== true) return false;
+  if (/^(?:\/cancel(?:@\w+)?|cancel)$/i.test(messageText)) {
+    const { error } = await supabase.rpc("cancel_telegram_faucetpay_deposit_session", {
+      p_telegram_id: telegramId,
+    });
+    if (error) throw new Error("Could not cancel FaucetPay amount entry");
+    if (!await sendTelegramMessage(chatId, "FaucetPay deposit amount entry cancelled.")) {
+      throw new Error("Could not send cancellation confirmation to Telegram");
+    }
+    return true;
+  }
+  const minimum = Number(session["minimum_usd"]);
+  const maximum = Number(session["maximum_usd"]);
+  const amount = parseTelegramFaucetPayDepositAmount(messageText, minimum, maximum);
+  if (amount === null) {
+    if (!await sendTelegramMessage(
+      chatId,
+      `Enter a valid amount between <b>$${minimum.toFixed(2)}</b> and <b>$${maximum.toFixed(2)}</b> USD, with no more than two decimal places. Send /cancel to stop.`,
+      { replyMarkup: telegramFaucetPayCancelKeyboard() },
+    )) throw new Error("Could not send FaucetPay amount validation message to Telegram");
+    return true;
+  }
+  const settings = await telegramFaucetPayDepositSettings();
+  const { data, error } = await supabase.rpc("create_telegram_faucetpay_deposit", {
+    p_telegram_id: telegramId,
+    p_amount_usd: amount,
+  });
+  if (error || !data || typeof data !== "object") {
+    logger.error(
+      { rpc_function: "create_telegram_faucetpay_deposit", rpc_error_code: error?.code ?? null },
+      "Telegram FaucetPay deposit creation RPC failed",
+    );
+    throw new Error("Could not create FaucetPay deposit");
+  }
+  const result = data as Record<string, unknown>;
+  if (result["success"] !== true) {
+    if (result["code"] === "invalid_amount") {
+      if (!await sendTelegramMessage(
+        chatId,
+        `Enter an amount between <b>$${Number(result["minimum_usd"]).toFixed(2)}</b> and <b>$${Number(result["maximum_usd"]).toFixed(2)}</b> USD.`,
+        { replyMarkup: telegramFaucetPayCancelKeyboard() },
+      )) throw new Error("Could not send updated FaucetPay limits to Telegram");
+      return true;
+    }
+    throw new Error("FaucetPay deposit could not be created");
+  }
+  if (result["code"] === "pending_exists") {
+    if (
+      typeof result["deposit_id"] !== "string" ||
+      typeof result["numeric_reference"] !== "string"
+    ) throw new Error("Pending FaucetPay deposit details are invalid");
+    await sendTelegramFaucetPayPending(
+      chatId,
+      result["deposit_id"],
+      Number(result["amount_usd"]),
+      result["numeric_reference"],
+    );
+    return true;
+  }
+  if (
+    result["code"] !== "created" ||
+    typeof result["deposit_id"] !== "string" ||
+    typeof result["numeric_reference"] !== "string" ||
+    !/^\d{8,10}$/.test(result["numeric_reference"]) ||
+    !Number.isFinite(Number(result["amount_usd"]))
+  ) throw new Error("FaucetPay deposit creation response is invalid");
+  if (!await sendTelegramMessage(
+    chatId,
+    telegramFaucetPayDepositMessage(Number(result["amount_usd"]), result["numeric_reference"]),
+    { replyMarkup: telegramFaucetPayConfirmKeyboard(settings.miniAppUrl, result["deposit_id"]) },
+  )) throw new Error("Could not send FaucetPay deposit confirmation to Telegram");
+  return true;
+}
+
+async function startTelegramTonConnectDeposit(chatId: number, telegramId: number): Promise<void> {
+  if (!supabase) throw new Error("Supabase server configuration is unavailable");
+  const { data, error } = await supabase.rpc("start_telegram_ton_connect_deposit_session", {
+    p_telegram_id: telegramId,
+  });
+  if (error || !data || typeof data !== "object") {
+    throw new Error("Could not start TON Connect deposit amount entry");
+  }
+  const result = data as Record<string, unknown>;
+  if (result["success"] !== true) {
+    if (result["code"] === "provider_disabled") {
+      if (!await sendTelegramMessage(chatId, "TON Connect deposits are currently unavailable.")) {
+        throw new Error("Could not send TON Connect availability message");
+      }
+      return;
+    }
+    const message = result["code"] === "advertiser_unavailable"
+      ? "An active advertiser account is required to make a deposit."
+      : "TON Connect deposit is not available for this account.";
+    if (!await sendTelegramMessage(chatId, message)) {
+      throw new Error("Could not send TON Connect eligibility message");
+    }
+    return;
+  }
+  if (result["code"] === "pending_exists") {
+    if (
+      typeof result["deposit_id"] !== "string" ||
+      typeof result["numeric_reference"] !== "string" ||
+      !/^\d{10}$/.test(result["numeric_reference"]) ||
+      !Number.isFinite(Number(result["amount_usd"]))
+    ) throw new Error("Pending TON Connect deposit details are invalid");
+    const miniAppUrl = await configuredMiniAppUrl();
+    if (!await sendTelegramMessage(
+      chatId,
+      telegramTonConnectDepositMessage(
+        Number(result["amount_usd"]),
+        result["numeric_reference"],
+      ),
+      { replyMarkup: telegramTonConnectDepositKeyboard(miniAppUrl, result["deposit_id"]) },
+    )) throw new Error("Could not send pending TON Connect deposit");
+    return;
+  }
+  if (
+    result["code"] !== "amount_session_started" ||
+    !Number.isFinite(Number(result["minimum_usd"])) ||
+    !Number.isFinite(Number(result["maximum_usd"]))
+  ) throw new Error("TON Connect deposit amount session could not be started");
+  if (!await sendTelegramMessage(
+    chatId,
+    telegramTonConnectDepositAmountPrompt(
+      Number(result["minimum_usd"]),
+      Number(result["maximum_usd"]),
+    ),
+    { replyMarkup: telegramTonConnectDepositCancelKeyboard() },
+  )) throw new Error("Could not send TON Connect deposit amount prompt");
+}
+
+async function handleTelegramTonConnectDepositCallback(
+  chatId: number,
+  telegramId: number,
+  callbackData: string,
+): Promise<boolean> {
+  if (callbackData !== "wallet_ton_connect_cancel") return false;
+  if (!supabase) throw new Error("Supabase server configuration is unavailable");
+  const { error } = await supabase.rpc(
+    "cancel_telegram_ton_connect_deposit_session",
+    { p_telegram_id: telegramId },
+  );
+  if (error) throw new Error("Could not cancel TON Connect deposit amount entry");
+  if (!await sendTelegramMessage(chatId, "TON Connect deposit amount entry cancelled.")) {
+    throw new Error("Could not send TON Connect cancellation confirmation");
+  }
+  return true;
+}
+
+async function handleTelegramTonConnectDepositAmount(
+  chatId: number,
+  telegramId: number,
+  messageText: string,
+): Promise<boolean> {
+  if (!supabase) throw new Error("Supabase server configuration is unavailable");
+  const { data: sessionData, error: sessionError } = await supabase.rpc(
+    "get_telegram_ton_connect_deposit_session",
+    { p_telegram_id: telegramId },
+  );
+  if (sessionError || !sessionData || typeof sessionData !== "object") {
+    throw new Error("Could not verify TON Connect deposit amount session");
+  }
+  const session = sessionData as Record<string, unknown>;
+  if (session["success"] !== true || session["awaiting_amount"] !== true) return false;
+
+  if (/^(?:\/cancel(?:@\w+)?|cancel)$/i.test(messageText)) {
+    const { error } = await supabase.rpc(
+      "cancel_telegram_ton_connect_deposit_session",
+      { p_telegram_id: telegramId },
+    );
+    if (error) throw new Error("Could not cancel TON Connect deposit amount entry");
+    if (!await sendTelegramMessage(chatId, "TON Connect deposit amount entry cancelled.")) {
+      throw new Error("Could not send TON Connect cancellation confirmation");
+    }
+    return true;
+  }
+
+  const minimum = Number(session["minimum_usd"]);
+  const maximum = Number(session["maximum_usd"]);
+  const amount = parseTelegramTonConnectDepositAmount(messageText, minimum, maximum);
+  if (amount === null) {
+    if (!await sendTelegramMessage(
+      chatId,
+      `Enter a valid amount between <b>$${minimum.toFixed(2)}</b> and <b>$${maximum.toFixed(2)}</b> USD, with no more than two decimal places. Send /cancel to stop.`,
+      { replyMarkup: telegramTonConnectDepositCancelKeyboard() },
+    )) throw new Error("Could not send TON Connect amount validation message");
+    return true;
+  }
+
+  const { data, error } = await supabase.rpc("begin_telegram_ton_connect_deposit", {
+    p_telegram_id: telegramId,
+    p_amount_usd: amount,
+  });
+  if (error || !data || typeof data !== "object") {
+    throw new Error("Could not create TON Connect deposit for the entered amount");
+  }
+  const result = data as Record<string, unknown>;
+  if (result["success"] !== true) {
+    if (result["code"] === "invalid_amount") {
+      const newMinimum = Number(result["minimum_usd"]);
+      const newMaximum = Number(result["maximum_usd"]);
+      if (!await sendTelegramMessage(
+        chatId,
+        `Enter an amount between <b>$${newMinimum.toFixed(2)}</b> and <b>$${newMaximum.toFixed(2)}</b> USD.`,
+        { replyMarkup: telegramTonConnectDepositCancelKeyboard() },
+      )) throw new Error("Could not send updated TON Connect deposit limits");
+      return true;
+    }
+    if (result["code"] === "amount_session_expired") {
+      if (!await sendTelegramMessage(chatId, "This TON Connect amount-entry session expired. Tap 💎 TON Connect to start again.")) {
+        throw new Error("Could not report expired TON Connect amount session");
+      }
+      return true;
+    }
+    throw new Error("TON Connect deposit could not be created");
+  }
+
+  if (
+    (result["code"] !== "created" && result["code"] !== "pending_exists") ||
+    typeof result["deposit_id"] !== "string" ||
+    typeof result["numeric_reference"] !== "string" ||
+    !/^\d{10}$/.test(result["numeric_reference"]) ||
+    !Number.isFinite(Number(result["amount_usd"]))
+  ) throw new Error("TON Connect deposit creation response is invalid");
+
+  const miniAppUrl = await configuredMiniAppUrl();
+  if (!await sendTelegramMessage(
+    chatId,
+    telegramTonConnectDepositMessage(
+      Number(result["amount_usd"]),
+      result["numeric_reference"],
+    ),
+    { replyMarkup: telegramTonConnectDepositKeyboard(miniAppUrl, result["deposit_id"]) },
+  )) throw new Error("Could not send TON Connect deposit invoice");
+  return true;
+}
+
+async function startTelegramStarsDeposit(chatId: number, telegramId: number): Promise<void> {
+  if (!supabase) throw new Error("Supabase server configuration is unavailable");
+  const { data, error } = await supabase.rpc("begin_telegram_stars_deposit", {
+    p_telegram_id: telegramId,
+  });
+  if (error || !data || typeof data !== "object") {
+    throw new Error("Could not start Telegram Stars deposit");
+  }
+  const result = data as Record<string, unknown>;
+  if (result["success"] !== true) {
+    if (result["code"] === "provider_disabled") {
+      if (!await sendTelegramMessage(chatId, "Telegram Stars deposits are currently unavailable.")) {
+        throw new Error("Could not send Telegram Stars availability message");
+      }
+      return;
+    }
+    throw new Error("Telegram Stars deposit is not available for this account");
+  }
+  const miniAppUrl = await configuredMiniAppUrl();
+  if (result["code"] === "pending_exists") {
+    if (
+      typeof result["deposit_id"] !== "string" ||
+      typeof result["numeric_reference"] !== "string" ||
+      !/^\d{10}$/.test(result["numeric_reference"])
+    ) throw new Error("Saved Telegram Stars deposit details are invalid");
+    if (!await sendTelegramMessage(
+      chatId,
+      telegramStarsPendingMessage(Number(result["amount_usd"]), result["numeric_reference"]),
+      { replyMarkup: telegramStarsPendingKeyboard(result["deposit_id"], miniAppUrl) },
+    )) throw new Error("Could not send pending Telegram Stars deposit");
+    return;
+  }
+  if (
+    result["code"] !== "amount_session_started" ||
+    !Number.isFinite(Number(result["minimum_usd"])) ||
+    !Number.isFinite(Number(result["maximum_usd"]))
+  ) throw new Error("Telegram Stars deposit amount session could not be started");
+  if (!await sendTelegramMessage(
+    chatId,
+    telegramStarsDepositAmountPrompt(
+      Number(result["minimum_usd"]),
+      Number(result["maximum_usd"]),
+    ),
+    { replyMarkup: telegramStarsCancelKeyboard() },
+  )) throw new Error("Could not send Telegram Stars amount prompt");
+}
+
+async function handleTelegramStarsDepositCallback(
+  chatId: number,
+  telegramId: number,
+  callbackData: string,
+): Promise<boolean> {
+  if (!supabase) throw new Error("Supabase server configuration is unavailable");
+  if (callbackData === "wallet_stars_cancel") {
+    const { error } = await supabase.rpc("cancel_telegram_stars_deposit_session", {
+      p_telegram_id: telegramId,
+    });
+    if (error) throw new Error("Could not cancel Telegram Stars amount entry");
+    if (!await sendTelegramMessage(chatId, "Telegram Stars deposit amount entry cancelled.")) {
+      throw new Error("Could not send Telegram Stars cancellation confirmation");
+    }
+    return true;
+  }
+  const match = /^wallet_stars_new:([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i.exec(callbackData);
+  if (!match) return false;
+  const { data, error } = await supabase.rpc("restart_telegram_stars_deposit", {
+    p_telegram_id: telegramId,
+    p_deposit_id: match[1],
+  });
+  if (error || !data || typeof data !== "object") {
+    throw new Error("Could not start a new Telegram Stars deposit");
+  }
+  const result = data as Record<string, unknown>;
+  if (result["success"] !== true) {
+    const message = result["code"] === "already_completed"
+      ? "This Telegram Stars deposit is already completed. Open Deposit to review the latest request."
+      : result["code"] === "provider_disabled"
+        ? "Telegram Stars deposits are currently unavailable."
+        : "A new Telegram Stars deposit could not be started. Please try again.";
+    if (!await sendTelegramMessage(chatId, message)) {
+      throw new Error("Could not send Telegram Stars restart result");
+    }
+    return true;
+  }
+  if (
+    result["code"] !== "amount_session_started" ||
+    !Number.isFinite(Number(result["minimum_usd"])) ||
+    !Number.isFinite(Number(result["maximum_usd"]))
+  ) throw new Error("Telegram Stars restart limits are invalid");
+  if (!await sendTelegramMessage(
+    chatId,
+    telegramStarsDepositAmountPrompt(
+      Number(result["minimum_usd"]),
+      Number(result["maximum_usd"]),
+    ),
+    { replyMarkup: telegramStarsCancelKeyboard() },
+  )) throw new Error("Could not send Telegram Stars amount prompt");
+  return true;
+}
+
+async function handleTelegramStarsDepositAmount(
+  chatId: number,
+  telegramId: number,
+  messageText: string,
+): Promise<boolean> {
+  if (!supabase) throw new Error("Supabase server configuration is unavailable");
+  const { data: sessionData, error: sessionError } = await supabase.rpc(
+    "get_telegram_stars_deposit_session",
+    { p_telegram_id: telegramId },
+  );
+  if (sessionError || !sessionData || typeof sessionData !== "object") {
+    throw new Error("Could not verify Telegram Stars deposit amount conversation");
+  }
+  const session = sessionData as Record<string, unknown>;
+  if (session["success"] !== true || session["awaiting_amount"] !== true) return false;
+  if (/^(?:\/cancel(?:@\w+)?|cancel)$/i.test(messageText)) {
+    const { error } = await supabase.rpc("cancel_telegram_stars_deposit_session", {
+      p_telegram_id: telegramId,
+    });
+    if (error) throw new Error("Could not cancel Telegram Stars amount entry");
+    if (!await sendTelegramMessage(chatId, "Telegram Stars deposit amount entry cancelled.")) {
+      throw new Error("Could not send Telegram Stars cancellation confirmation");
+    }
+    return true;
+  }
+  const minimum = Number(session["minimum_usd"]);
+  const maximum = Number(session["maximum_usd"]);
+  const amount = parseTelegramStarsDepositAmount(messageText, minimum, maximum);
+  if (amount === null) {
+    if (!await sendTelegramMessage(
+      chatId,
+      `Enter a valid amount between <b>$${minimum.toFixed(2)}</b> and <b>$${maximum.toFixed(2)}</b> USD, with no more than two decimal places. Send /cancel to stop.`,
+      { replyMarkup: telegramStarsCancelKeyboard() },
+    )) throw new Error("Could not send Telegram Stars amount validation message");
+    return true;
+  }
+  const { data, error } = await supabase.rpc("create_telegram_stars_deposit", {
+    p_telegram_id: telegramId,
+    p_amount_usd: amount,
+  });
+  if (error || !data || typeof data !== "object") {
+    throw new Error("Could not create Telegram Stars deposit");
+  }
+  const result = data as Record<string, unknown>;
+  if (result["success"] !== true) {
+    if (result["code"] === "invalid_amount") {
+      const newMinimum = Number(result["minimum_usd"]);
+      const newMaximum = Number(result["maximum_usd"]);
+      if (!await sendTelegramMessage(
+        chatId,
+        `Enter an amount between <b>$${newMinimum.toFixed(2)}</b> and <b>$${newMaximum.toFixed(2)}</b> USD.`,
+        { replyMarkup: telegramStarsCancelKeyboard() },
+      )) throw new Error("Could not send updated Telegram Stars limits");
+      return true;
+    }
+    throw new Error("Telegram Stars deposit could not be created");
+  }
+  const miniAppUrl = await configuredMiniAppUrl();
+  if (result["code"] === "pending_exists") {
+    if (
+      typeof result["deposit_id"] !== "string" ||
+      typeof result["numeric_reference"] !== "string" ||
+      !/^\d{10}$/.test(result["numeric_reference"])
+    ) throw new Error("Pending Telegram Stars deposit details are invalid");
+    if (!await sendTelegramMessage(
+      chatId,
+      telegramStarsPendingMessage(Number(result["amount_usd"]), result["numeric_reference"]),
+      { replyMarkup: telegramStarsPendingKeyboard(result["deposit_id"], miniAppUrl) },
+    )) throw new Error("Could not send pending Telegram Stars deposit");
+    return true;
+  }
+  if (
+    result["code"] !== "created" ||
+    typeof result["deposit_id"] !== "string" ||
+    typeof result["numeric_reference"] !== "string" ||
+    !/^\d{10}$/.test(result["numeric_reference"])
+  ) throw new Error("Telegram Stars deposit creation response is invalid");
+  if (!await sendTelegramMessage(
+    chatId,
+    telegramStarsCreatedMessage(Number(result["amount_usd"]), result["numeric_reference"]),
+    { replyMarkup: telegramStarsConfirmKeyboard(miniAppUrl, result["deposit_id"]) },
+  )) throw new Error("Could not send Telegram Stars deposit confirmation");
+  return true;
+}
+
+function telegramCryptoAmountPrompt(minimum: number, maximum: number): string {
+  return "💵 Enter the amount you want to deposit (USD):\n\n" +
+    "Add funds to your FaucetX Advertising Balance.\n\n" +
+    `Minimum Crypto deposit: <b>$${minimum.toFixed(2)}</b>\n` +
+    `Maximum Crypto deposit: <b>$${maximum.toFixed(2)}</b>\n\n` +
+    "<i>Example: 1, 5, 10, 20 or 50.</i>";
+}
+
+async function diagnoseTelegramCryptoDepositConfiguration(requireCryptoEnabled = true) {
+  if (!supabase) {
+    const check = checkTelegramCryptoDepositConfiguration({
+      supabaseClientAvailable: false,
+      supabaseUrlPresent: Boolean(supabaseUrl),
+      supabaseServiceRoleKeyPresent: Boolean(serviceRoleKey),
+      settingsQuerySuccessful: false,
+      settings: null,
+      apiKeyOverride: process.env["NOWPAYMENTS_API_KEY"],
+      ipnSecretOverride: process.env["NOWPAYMENTS_IPN_SECRET"],
+      requireCryptoEnabled,
+    });
+    logger.error(
+      { stage: "telegram_crypto_deposit_configuration", ...check.diagnostics, failure_reason: check.failure_reason },
+      "Telegram Crypto deposit configuration is unavailable",
+    );
+    return check;
+  }
+
+  let data: Record<string, unknown> | null = null;
+  let error: { code?: string; message?: string } | null = null;
+  try {
+    const result = await supabase
+      .from("platform_settings")
+      .select("bot_crypto_enabled,nowpayments_enabled,nowpayments_api_key,nowpayments_ip_secret,telegram_mini_app_url")
+      .eq("id", 1)
+      .maybeSingle();
+    data = result.data;
+    error = result.error;
+  } catch (queryError) {
+    error = {
+      code: "SETTINGS_QUERY_THROWN",
+      message: queryError instanceof Error ? queryError.message : "Unknown settings query failure",
+    };
+  }
+  const check = checkTelegramCryptoDepositConfiguration({
+    supabaseClientAvailable: true,
+    supabaseUrlPresent: Boolean(supabaseUrl),
+    supabaseServiceRoleKeyPresent: Boolean(serviceRoleKey),
+    settingsQuerySuccessful: !error,
+    settings: data,
+    apiKeyOverride: process.env["NOWPAYMENTS_API_KEY"],
+    ipnSecretOverride: process.env["NOWPAYMENTS_IPN_SECRET"],
+    requireCryptoEnabled,
+  });
+  if (check.failure_reason) {
+    logger.error(
+      {
+        stage: "telegram_crypto_deposit_configuration",
+        ...check.diagnostics,
+        failure_reason: check.failure_reason,
+        settings_error_code: error?.code ?? null,
+        settings_error_message: safeTelegramCryptoDiagnosticMessage(error?.message),
+      },
+      "Telegram Crypto deposit configuration is unavailable",
+    );
+  } else {
+    logger.info(
+      { stage: "telegram_crypto_deposit_configuration", ...check.diagnostics },
+      "Telegram Crypto deposit configuration is ready",
+    );
+  }
+  return check;
+}
+
+async function configuredCryptoDepositSettings(requireCryptoEnabled = true) {
+  const check = await diagnoseTelegramCryptoDepositConfiguration(requireCryptoEnabled);
+  if (check.failure_reason || !check.mini_app_url) {
+    throw new TelegramCryptoDepositConfigurationError(
+      check.failure_reason ?? "mini_app_url_invalid",
+    );
+  }
+  return { miniAppUrl: check.mini_app_url };
+}
+
+async function sendTelegramCryptoInvoiceMessage(
+  chatId: number,
+  depositId: string,
+): Promise<void> {
+  const { miniAppUrl } = await configuredCryptoDepositSettings(false);
+  if (!supabase) throw new Error("Supabase server configuration is unavailable");
+  const { data: deposit, error } = await supabase
+    .from("advertiser_deposits")
+    .select("numeric_order_reference")
+    .eq("id", depositId)
+    .maybeSingle();
+  if (error || !deposit) throw new Error("Could not load Crypto deposit reference");
+  const numericReference = typeof deposit.numeric_order_reference === "string"
+    ? deposit.numeric_order_reference
+    : depositId;
+  const sent = await sendTelegramMessage(
+    chatId,
+    telegramCryptoInvoiceMessage(depositId, numericReference),
+    { replyMarkup: telegramCryptoInvoiceKeyboard(miniAppUrl, depositId) },
+  );
+  if (!sent) throw new Error("Could not send Crypto deposit confirmation to Telegram");
+}
+
+async function reconcileTelegramCryptoDepositForUser(
+  telegramId: number,
+  depositId: string,
+): Promise<{
+  deposit: TelegramCryptoDepositRecoveryRecord;
+  state: Awaited<ReturnType<typeof reconcileTelegramCryptoDeposit>>["state"];
+  providerStatus: string | null;
+}> {
+  if (!supabase) throw new Error("Supabase server configuration is unavailable");
+  const { data: profile, error: profileError } = await supabase
+    .from("profiles")
+    .select("id")
+    .eq("telegram_id", telegramId)
+    .maybeSingle();
+  if (profileError || !profile) throw new Error("Could not verify Telegram deposit ownership");
+  const { data: isOwner, error: ownerError } = await supabase.rpc(
+    "is_telegram_crypto_deposit_order_owner",
+    { p_user_id: profile.id, p_deposit_id: depositId },
+  );
+  if (ownerError || isOwner !== true) throw new Error("Could not verify Telegram deposit ownership");
+  const { data: deposit, error: depositError } = await supabase
+    .from("advertiser_deposits")
+    .select("id,amount_usd,status,nowpayments_id,nowpayments_invoice_id,payment_url,numeric_order_reference,created_at,metadata")
+    .eq("id", depositId)
+    .eq("payment_method", "crypto")
+    .maybeSingle();
+  if (depositError || !deposit) throw new Error("Could not retrieve Telegram Crypto deposit");
+
+  let apiKey = process.env["NOWPAYMENTS_API_KEY"] ?? "";
+  if (deposit.nowpayments_id && !apiKey) {
+    const { data: settings, error: settingsError } = await supabase
+      .from("platform_settings")
+      .select("nowpayments_api_key")
+      .eq("id", 1)
+      .maybeSingle();
+    if (settingsError || !settings) throw new Error("Could not load NOWPayments status configuration");
+    apiKey = typeof settings.nowpayments_api_key === "string" ? settings.nowpayments_api_key : "";
+  }
+  const result = await reconcileTelegramCryptoDeposit(
+    supabase,
+    profile.id,
+    deposit,
+    apiKey,
+  );
+  return { deposit, state: result.state, providerStatus: result.providerStatus };
+}
+
+async function startTelegramCryptoDeposit(chatId: number, telegramId: number): Promise<void> {
+  if (!supabase) {
+    logger.error(
+      {
+        stage: "telegram_crypto_deposit_entry",
+        rpc_function: "begin_telegram_crypto_deposit_amount_session",
+        supabase_client_available: false,
+      },
+      "Telegram Crypto deposit entry could not call its amount-session RPC",
+    );
+    throw new Error("Supabase server configuration is unavailable");
+  }
+  const rpcFunction = "begin_telegram_crypto_deposit_amount_session";
+  const { data, error } = await supabase.rpc("begin_telegram_crypto_deposit_amount_session", {
+    p_telegram_id: telegramId,
+  });
+  if (error || !data || typeof data !== "object") {
+    const diagnostics = telegramCryptoDepositRpcDiagnostics(data, error);
+    logger.error(
+      { stage: "telegram_crypto_deposit_entry", rpc_function: rpcFunction, ...diagnostics },
+      "Telegram Crypto deposit amount-session RPC failed",
+    );
+    throw new Error("Unable to prepare Crypto deposit");
+  }
+  const result = data as Record<string, unknown>;
+  if (result["success"] !== true) {
+    const diagnostics = telegramCryptoDepositRpcDiagnostics(result);
+    logger.warn(
+      { stage: "telegram_crypto_deposit_entry", rpc_function: rpcFunction, ...diagnostics },
+      "Telegram Crypto deposit amount session was not started",
+    );
+    let configurationCheck: Awaited<ReturnType<typeof diagnoseTelegramCryptoDepositConfiguration>> | null = null;
+    if (result["code"] === "provider_disabled") {
+      configurationCheck = await diagnoseTelegramCryptoDepositConfiguration();
+    }
+    const text = result["code"] === "profile_not_found"
+      ? "Link your Telegram account to FaucetX before making an advertising deposit."
+      : result["code"] === "advertiser_unavailable"
+        ? "An active advertiser account is required to receive Advertising Balance funds."
+        : result["code"] === "provider_disabled" && configurationCheck?.failure_reason
+          ? telegramCryptoDepositConfigurationMessage(configurationCheck.failure_reason)
+          : "Crypto deposits could not be started because the payment service is not ready. Please contact FaucetX support.";
+    if (!await sendTelegramMessage(chatId, text)) {
+      throw new Error("Could not send Crypto deposit response to Telegram");
+    }
+    return;
+  }
+  logger.info(
+    {
+      stage: "telegram_crypto_deposit_entry",
+      rpc_function: rpcFunction,
+      ...telegramCryptoDepositRpcDiagnostics(result),
+    },
+    "Telegram Crypto deposit amount-session RPC succeeded",
+  );
+  if (result["code"] === "pending_exists" && typeof result["deposit_id"] === "string") {
+    const recovery = await reconcileTelegramCryptoDepositForUser(
+      telegramId,
+      result["deposit_id"],
+    );
+    if (recovery.state === "stale" || recovery.state === "terminal") {
+      await startTelegramCryptoDeposit(chatId, telegramId);
+      return;
+    }
+    const invoiceAge = Date.now() - telegramCryptoDepositInvoiceCreatedAt(recovery.deposit);
+    if (recovery.state === "status_unavailable" && recovery.deposit.nowpayments_id) {
+      if (!await sendTelegramMessage(
+        chatId,
+        "NOWPayments returned an unrecognized status for your payment. Your deposit is preserved. Retry the status check or contact support before paying again.",
+      )) throw new Error("Could not send deposit reconciliation status to Telegram");
+      return;
+    }
+    if (
+      recovery.state === "status_unavailable" &&
+      recovery.deposit.payment_url &&
+      invoiceAge >= TELEGRAM_CRYPTO_PAYMENT_LIFETIME_MS
+    ) {
+      if (!await sendTelegramMessage(
+        chatId,
+        "We could not safely verify the status of your older NOWPayments invoice. Your deposit remains protected. Please retry shortly or contact support; do not start or pay a second deposit yet.",
+      )) throw new Error("Could not send deposit reconciliation status to Telegram");
+      return;
+    }
+    const { miniAppUrl } = await configuredCryptoDepositSettings(false);
+    if (!await sendTelegramMessage(
+      chatId,
+      telegramCryptoPendingMessage(
+        result["deposit_id"],
+        recovery.deposit.numeric_order_reference ?? result["deposit_id"],
+        Boolean(recovery.deposit.payment_url && recovery.deposit.nowpayments_invoice_id),
+      ),
+      { replyMarkup: telegramCryptoPendingKeyboard(result["deposit_id"], miniAppUrl) },
+    )) {
+      throw new Error("Could not send pending Crypto deposit details to Telegram");
+    }
+    return;
+  }
+  const minimum = Number(result["minimum_usd"]);
+  const maximum = Number(result["maximum_usd"]);
+  if (
+    result["code"] !== "amount_session_started" ||
+    !Number.isFinite(minimum) || minimum <= 0 ||
+    !Number.isFinite(maximum) || maximum < minimum
+  ) {
+    throw new Error("Crypto deposit amount settings are invalid");
+  }
+  try {
+    await configuredCryptoDepositSettings();
+  } catch (error) {
+    const { error: cancelError } = await supabase.rpc(
+      "cancel_telegram_crypto_deposit_amount_session",
+      { p_telegram_id: telegramId },
+    );
+    if (cancelError) {
+      logger.error(
+        { telegram_id: telegramId, code: cancelError.code },
+        "Could not cancel unavailable Crypto deposit amount session",
+      );
+    }
+    throw error;
+  }
+  if (!await sendTelegramMessage(
+    chatId,
+    telegramCryptoAmountPrompt(minimum, maximum),
+    { replyMarkup: telegramCryptoCancelKeyboard() },
+  )) {
+    throw new Error("Could not send Crypto deposit amount prompt to Telegram");
+  }
+}
+
+async function handleTelegramCryptoDepositCallback(
+  chatId: number,
+  telegramId: number,
+  callbackData: string,
+): Promise<boolean> {
+  if (!supabase) throw new Error("Supabase server configuration is unavailable");
+  if (callbackData === "wallet_crypto_cancel") {
+    const { error } = await supabase.rpc("cancel_telegram_crypto_deposit_amount_session", {
+      p_telegram_id: telegramId,
+    });
+    if (error) throw new Error("Could not cancel Crypto deposit amount entry");
+    if (!await sendTelegramMessage(chatId, "Crypto deposit amount entry cancelled.")) {
+      throw new Error("Could not send cancellation confirmation to Telegram");
+    }
+    return true;
+  }
+
+  const match = /^wallet_crypto_(continue|new):([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i.exec(callbackData);
+  if (!match) return false;
+  const referenceId = match[2]!;
+  if (match[1] === "new") {
+    await configuredCryptoDepositSettings();
+    const recovery = await reconcileTelegramCryptoDepositForUser(telegramId, referenceId);
+    const hasInvoice = Boolean(recovery.deposit.payment_url && recovery.deposit.nowpayments_invoice_id);
+    if (hasInvoice && recovery.state !== "stale" && recovery.state !== "terminal") {
+      const age = Date.now() - telegramCryptoDepositInvoiceCreatedAt(recovery.deposit);
+      const message = recovery.state === "processing"
+        ? "Your existing NOWPayments payment is already being processed. Do not start or submit another payment. Continue the existing order to monitor its status."
+        : recovery.state === "status_unavailable" && recovery.deposit.nowpayments_id
+          ? "NOWPayments returned an unrecognized status for your payment. Your deposit is preserved. Retry the status check or contact support before paying again or starting a new deposit."
+        : recovery.state === "status_unavailable" && age >= TELEGRAM_CRYPTO_PAYMENT_LIFETIME_MS
+          ? "We could not safely reconcile your older NOWPayments invoice. It remains protected. Please retry the status check or contact support; do not pay through the old invoice or start another deposit yet."
+          : "Your previous NOWPayments invoice is still available. Use Continue to resume the same payment. Start a New is available only after FaucetX safely reconciles an expired attempt.";
+      if (!await sendTelegramMessage(
+        chatId,
+        message,
+        { replyMarkup: telegramCryptoPendingKeyboard(
+          referenceId,
+          (await configuredCryptoDepositSettings(false)).miniAppUrl,
+        ) },
+      )) throw new Error("Could not send deposit status to Telegram");
+      return true;
+    }
+
+    if (!hasInvoice && recovery.deposit.status === "pending") {
+      const { data, error } = await supabase.rpc("abandon_telegram_crypto_deposit", {
+        p_telegram_id: telegramId,
+        p_deposit_id: referenceId,
+      });
+      if (error || !data || typeof data !== "object") throw new Error("Could not start a new Crypto deposit");
+      const result = data as Record<string, unknown>;
+      if (result["success"] !== true) {
+        const message = result["code"] === "invoice_already_started"
+          ? "A payment invoice is still attached to this deposit. Continue it to avoid losing track of a payment."
+          : "This deposit can no longer be abandoned. Continue with the current order or contact support.";
+        if (!await sendTelegramMessage(chatId, message)) throw new Error("Could not send deposit status to Telegram");
+        return true;
+      }
+    }
+    await startTelegramCryptoDeposit(chatId, telegramId);
+    return true;
+  }
+
+  const recovery = await reconcileTelegramCryptoDepositForUser(telegramId, referenceId);
+  if (recovery.state === "stale") {
+    if (!await sendTelegramMessage(
+      chatId,
+      telegramCryptoStaleMessage(
+        referenceId,
+        recovery.deposit.numeric_order_reference ?? referenceId,
+      ),
+      { replyMarkup: telegramCryptoStaleKeyboard(referenceId) },
+    )) throw new Error("Could not send stale deposit status to Telegram");
+    return true;
+  }
+  if (recovery.state === "terminal") {
+    await startTelegramCryptoDeposit(chatId, telegramId);
+    return true;
+  }
+  const invoiceAge = Date.now() - telegramCryptoDepositInvoiceCreatedAt(recovery.deposit);
+  if (recovery.state === "status_unavailable" && recovery.deposit.nowpayments_id) {
+    if (!await sendTelegramMessage(
+      chatId,
+      "NOWPayments returned an unrecognized status for your payment. Your deposit is preserved. Retry the status check or contact support before paying again.",
+    )) throw new Error("Could not send deposit reconciliation status to Telegram");
+    return true;
+  }
+  if (
+    recovery.state === "status_unavailable" &&
+    recovery.deposit.payment_url &&
+    invoiceAge >= TELEGRAM_CRYPTO_PAYMENT_LIFETIME_MS
+  ) {
+    if (!await sendTelegramMessage(
+      chatId,
+      "We could not safely verify the status of your older NOWPayments invoice. It remains protected. Please retry shortly or contact support; do not pay through the old checkout page.",
+    )) throw new Error("Could not send deposit reconciliation status to Telegram");
+    return true;
+  }
+  await sendTelegramCryptoInvoiceMessage(chatId, referenceId);
+  return true;
+}
+
+async function handleTelegramCryptoDepositAmount(
+  chatId: number,
+  telegramId: number,
+  messageText: string,
+): Promise<boolean> {
+  if (!supabase) throw new Error("Supabase server configuration is unavailable");
+  const { data: sessionData, error: sessionError } = await supabase.rpc(
+    "get_telegram_crypto_deposit_amount_session",
+    { p_telegram_id: telegramId },
+  );
+  if (sessionError || !sessionData || typeof sessionData !== "object") {
+    logger.error(
+      {
+        stage: "telegram_crypto_deposit_amount",
+        rpc_function: "get_telegram_crypto_deposit_amount_session",
+        rpc_error_code: sessionError?.code ?? null,
+        rpc_error_message: safeTelegramCryptoDiagnosticMessage(sessionError?.message),
+      },
+      "Telegram Crypto amount-session lookup failed",
+    );
+    throw new Error("Could not verify Crypto deposit amount conversation");
+  }
+  const session = sessionData as Record<string, unknown>;
+  if (session["success"] !== true || session["awaiting_amount"] !== true) return false;
+
+  if (/^(?:\/cancel(?:@\w+)?|cancel)$/i.test(messageText)) {
+    const { error } = await supabase.rpc("cancel_telegram_crypto_deposit_amount_session", {
+      p_telegram_id: telegramId,
+    });
+    if (error) throw new Error("Could not cancel Crypto deposit amount entry");
+    if (!await sendTelegramMessage(chatId, "Crypto deposit amount entry cancelled.")) {
+      throw new Error("Could not send cancellation confirmation to Telegram");
+    }
+    return true;
+  }
+  const minimum = Number(session["minimum_usd"]);
+  const maximum = Number(session["maximum_usd"]);
+  const amount = parseTelegramCryptoDepositAmount(messageText, minimum, maximum);
+  if (amount === null) {
+    if (!await sendTelegramMessage(
+      chatId,
+      `Enter a valid amount between <b>$${minimum.toFixed(2)}</b> and <b>$${maximum.toFixed(2)}</b> USD, with no more than two decimal places. Send /cancel to stop.`,
+      { replyMarkup: telegramCryptoCancelKeyboard() },
+    )) {
+      throw new Error("Could not send amount validation message to Telegram");
+    }
+    return true;
+  }
+
+  try {
+    await configuredCryptoDepositSettings();
+  } catch (error) {
+    const { error: cancelError } = await supabase.rpc(
+      "cancel_telegram_crypto_deposit_amount_session",
+      { p_telegram_id: telegramId },
+    );
+    if (cancelError) {
+      logger.error(
+        { telegram_id: telegramId, code: cancelError.code },
+        "Could not cancel disabled Crypto deposit amount session",
+      );
+    }
+    const message = error instanceof TelegramCryptoDepositConfigurationError
+      ? error.message
+      : "Crypto deposits could not be started because the payment service is not ready. Please contact FaucetX support.";
+    if (!await sendTelegramMessage(chatId, message)) {
+      throw new Error("Could not send Crypto deposit availability message to Telegram");
+    }
+    return true;
+  }
+
+  const { data, error } = await supabase.rpc("create_telegram_crypto_deposit", {
+    p_telegram_id: telegramId,
+    p_amount_usd: amount,
+  });
+  if (error || !data || typeof data !== "object") {
+    logger.error(
+      {
+        stage: "telegram_crypto_deposit_amount",
+        rpc_function: "create_telegram_crypto_deposit",
+        rpc_error_code: error?.code ?? null,
+        rpc_error_message: safeTelegramCryptoDiagnosticMessage(error?.message),
+      },
+      "Telegram Crypto deposit order RPC failed",
+    );
+    throw new Error("Could not create Crypto deposit order");
+  }
+  const result = data as Record<string, unknown>;
+  if (result["success"] !== true) {
+    if (result["code"] === "invalid_amount") {
+      const currentMinimum = Number(result["minimum_usd"]);
+      const currentMaximum = Number(result["maximum_usd"]);
+      if (!await sendTelegramMessage(
+        chatId,
+        `The Crypto deposit limit changed. Enter an amount between <b>$${currentMinimum.toFixed(2)}</b> and <b>$${currentMaximum.toFixed(2)}</b> USD.`,
+        { replyMarkup: telegramCryptoCancelKeyboard() },
+      )) throw new Error("Could not send updated deposit limits to Telegram");
+      return true;
+    }
+    throw new Error("Crypto deposit order could not be created");
+  }
+  if (result["code"] === "pending_exists" && typeof result["deposit_id"] === "string") {
+    const recovery = await reconcileTelegramCryptoDepositForUser(
+      telegramId,
+      result["deposit_id"],
+    );
+    const { miniAppUrl } = await configuredCryptoDepositSettings(false);
+    if (!await sendTelegramMessage(
+      chatId,
+      telegramCryptoPendingMessage(
+        result["deposit_id"],
+        recovery.deposit.numeric_order_reference ?? result["deposit_id"],
+        Boolean(recovery.deposit.payment_url && recovery.deposit.nowpayments_invoice_id),
+      ),
+      { replyMarkup: telegramCryptoPendingKeyboard(result["deposit_id"], miniAppUrl) },
+    )) throw new Error("Could not send existing deposit details to Telegram");
+    return true;
+  }
+  if (result["code"] !== "created" || typeof result["deposit_id"] !== "string") {
+    throw new Error("Crypto deposit order could not be created");
+  }
+  await sendTelegramCryptoInvoiceMessage(chatId, result["deposit_id"]);
+  return true;
+}
+
 async function showBalance(chatId: number, telegramId: number, messageId?: number): Promise<void> {
   const text = await balanceText(telegramId);
   if (messageId) {
@@ -435,6 +1783,154 @@ router.post("/telegram/webhook", async (req, res) => {
   const update = req.body as TelegramUpdate;
   const requestId = newTelegramCampaignRequestId();
   try {
+    if (update.pre_checkout_query) {
+      const query = update.pre_checkout_query;
+      if (typeof query.id !== "string" || !query.id) {
+        logger.error({ update_id: update.update_id }, "Telegram Stars pre-checkout query was malformed");
+        res.json({ ok: true });
+        return;
+      }
+      let accepted = false;
+      if (
+        supabase &&
+        typeof query.id === "string" &&
+        Number.isSafeInteger(query.from?.id) &&
+        typeof query.invoice_payload === "string" &&
+        typeof query.currency === "string" &&
+        Number.isSafeInteger(query.total_amount)
+      ) {
+        try {
+          const { data, error } = await supabase.rpc(
+            "validate_telegram_stars_pre_checkout",
+            {
+              p_payload: query.invoice_payload,
+              p_telegram_id: query.from.id,
+              p_currency: query.currency,
+              p_total_amount: query.total_amount,
+            },
+          ).abortSignal(AbortSignal.timeout(4_000));
+          accepted = !error && Boolean(
+            data &&
+            typeof data === "object" &&
+            (data as Record<string, unknown>)["success"] === true,
+          );
+          if (error) {
+            logger.error(
+              { rpc_error_code: error.code },
+              "Telegram Stars pre-checkout validation failed",
+            );
+          }
+        } catch (error) {
+          logger.error(
+            { error: error instanceof Error ? error.message : "unknown" },
+            "Telegram Stars pre-checkout validation timed out or failed",
+          );
+        }
+      }
+      const answered = await answerTelegramPreCheckoutQuery(
+        query.id,
+        accepted,
+        accepted ? undefined : "This Stars payment is no longer available. Return to FaucetX and try again.",
+      );
+      if (!answered) {
+        logger.error({ query_id: query.id }, "Telegram Stars pre-checkout response could not be delivered");
+      }
+      res.json({ ok: true });
+      return;
+    }
+
+    if (update.message?.successful_payment) {
+      const message = update.message;
+      const payment = message.successful_payment;
+      if (!payment) {
+        res.json({ ok: true });
+        return;
+      }
+      if (
+        !supabase ||
+        !isPrivateUserMessage(message) ||
+        !Number.isSafeInteger(update.update_id) ||
+        !Number.isSafeInteger(message.from?.id) ||
+        typeof payment.invoice_payload !== "string" ||
+        typeof payment.currency !== "string" ||
+        !Number.isSafeInteger(payment.total_amount) ||
+        typeof payment.telegram_payment_charge_id !== "string"
+      ) {
+        logger.error({ update_id: update.update_id }, "Telegram Stars successful payment update was malformed");
+        res.json({ ok: true });
+        return;
+      }
+      const settlement = await supabase.rpc(
+        "settle_telegram_stars_deposit",
+        {
+          p_payload: payment.invoice_payload,
+          p_telegram_id: message.from!.id,
+          p_currency: payment.currency,
+          p_total_amount: payment.total_amount,
+          p_telegram_payment_charge_id: payment.telegram_payment_charge_id,
+          p_provider_payment_charge_id: payment.provider_payment_charge_id ?? null,
+          p_update_id: update.update_id,
+        },
+      ).abortSignal(AbortSignal.timeout(8_000)).then(
+        (result) => result,
+        (settlementError: unknown) => {
+          logger.error(
+            { error: settlementError instanceof Error ? settlementError.message : "unknown" },
+            "Telegram Stars settlement request failed",
+          );
+          return null;
+        },
+      );
+      if (settlement === null) {
+        res.status(503).json({ error: "Telegram Stars payment settlement is temporarily unavailable" });
+        return;
+      }
+      const { data, error } = settlement;
+      if (error) {
+        logger.error(
+          {
+            rpc_error_code: error.code,
+            update_id: update.update_id,
+          },
+          "Telegram Stars settlement RPC failed",
+        );
+        res.status(503).json({ error: "Telegram Stars payment settlement is temporarily unavailable" });
+        return;
+      }
+      if (
+        !data ||
+        typeof data !== "object" ||
+        (data as Record<string, unknown>)["success"] !== true
+      ) {
+        logger.error(
+          {
+            result_code: data && typeof data === "object"
+              ? (data as Record<string, unknown>)["code"] ?? null
+              : null,
+            update_id: update.update_id,
+          },
+          "Telegram Stars successful payment was rejected by settlement validation",
+        );
+        if (!await sendTelegramMessage(
+          message.chat.id,
+          "Telegram reported a Stars payment, but FaucetX could not match it to an eligible deposit. Please contact support and do not pay again.",
+        )) {
+          logger.error({ update_id: update.update_id }, "Could not notify user about unmatched Telegram Stars payment");
+        }
+        res.json({ ok: true });
+        return;
+      }
+      logger.info(
+        {
+          result_code: (data as Record<string, unknown>)["code"],
+          update_id: update.update_id,
+        },
+        "Telegram Stars payment update processed",
+      );
+      res.json({ ok: true });
+      return;
+    }
+
     if (update.message_reaction !== undefined) {
       const reactionUpdate = parseTelegramMessageReactionUpdate(update);
       if (!reactionUpdate) {
@@ -641,7 +2137,80 @@ router.post("/telegram/webhook", async (req, res) => {
         res.json({ ok: true });
         return;
       }
+      if (
+        callback.data?.startsWith("wallet_deposit_") &&
+        callback.message &&
+        isPrivateCallback(callback)
+      ) {
+        await sendTelegramWalletDepositCallback(
+          callback.message.chat.id,
+          callback.from.id,
+          callback.data,
+        );
+        res.json({ ok: true });
+        return;
+      }
+      if (
+        callback.data === "wallet_ton_connect_cancel" &&
+        callback.message &&
+        isPrivateCallback(callback)
+      ) {
+        await handleTelegramTonConnectDepositCallback(
+          callback.message.chat.id,
+          callback.from.id,
+          callback.data,
+        );
+        res.json({ ok: true });
+        return;
+      }
+      if (
+        callback.data?.startsWith("wallet_crypto_") &&
+        callback.message &&
+        isPrivateCallback(callback)
+      ) {
+        await handleTelegramCryptoDepositCallback(
+          callback.message.chat.id,
+          callback.from.id,
+          callback.data,
+        );
+        res.json({ ok: true });
+        return;
+      }
+      if (
+        callback.data?.startsWith("wallet_faucetpay_") &&
+        callback.message &&
+        isPrivateCallback(callback)
+      ) {
+        await handleTelegramFaucetPayDepositCallback(
+          callback.message.chat.id,
+          callback.from.id,
+          callback.data,
+        );
+        res.json({ ok: true });
+        return;
+      }
+      if (
+        callback.data?.startsWith("wallet_stars_") &&
+        callback.message &&
+        isPrivateCallback(callback)
+      ) {
+        await handleTelegramStarsDepositCallback(
+          callback.message.chat.id,
+          callback.from.id,
+          callback.data,
+        );
+        res.json({ ok: true });
+        return;
+      }
       if (await handleTelegramPostAdCallback(callback)) {
+        res.json({ ok: true });
+        return;
+      }
+      if (await handleTelegramPostAdWizardCallback(callback)) {
+        res.json({ ok: true });
+        return;
+      }
+      if (await handleTelegramSurfAdCallback(callback)) {
         res.json({ ok: true });
         return;
       }
@@ -678,14 +2247,24 @@ router.post("/telegram/webhook", async (req, res) => {
     const messageText = message.text?.trim();
     const botAdminCommand = messageText?.split(/\s+/)[0]?.toLowerCase().split("@")[0];
     if (botAdminCommand === "/botadmin") {
-      if (!await telegramBotAdminModeEnabled(message.from!.id)) {
+      const adminState = await telegramBotAdminState(message.from!.id);
+      if (!adminState.modeEnabled) {
         await sendTelegramMessage(message.chat.id, "Bot Admin Mode is unavailable.", {
           replyMarkup: replyKeyboard,
         });
         res.json({ ok: true });
         return;
       }
-      if (messageText === "📊 Ads" && await telegramBotAdminModeEnabled(message.from!.id)) {
+      if (!adminState.testModeEnabled) {
+        await sendTelegramMessage(
+          message.chat.id,
+          "Real Bot Admin campaigns are unavailable until platform-sponsored funding and verified settlement are connected.",
+          { replyMarkup: replyKeyboard },
+        );
+        res.json({ ok: true });
+        return;
+      }
+      if (messageText === "📊 Ads" && adminState.modeEnabled) {
         const adminMenu = telegramBotAdminMenu();
         await sendTelegramMessage(message.chat.id, adminMenu.text, {
           replyMarkup: adminMenu.replyMarkup,
@@ -700,6 +2279,38 @@ router.post("/telegram/webhook", async (req, res) => {
       res.json({ ok: true });
       return;
     }
+    if (messageText && await handleTelegramFaucetPayDepositAmount(
+      message.chat.id,
+      message.from!.id,
+      messageText,
+    )) {
+      res.json({ ok: true });
+      return;
+    }
+    if (messageText && await handleTelegramStarsDepositAmount(
+      message.chat.id,
+      message.from!.id,
+      messageText,
+    )) {
+      res.json({ ok: true });
+      return;
+    }
+    if (messageText && await handleTelegramTonConnectDepositAmount(
+      message.chat.id,
+      message.from!.id,
+      messageText,
+    )) {
+      res.json({ ok: true });
+      return;
+    }
+    if (messageText && await handleTelegramCryptoDepositAmount(
+      message.chat.id,
+      message.from!.id,
+      messageText,
+    )) {
+      res.json({ ok: true });
+      return;
+    }
     if (
       await restrictTelegramEarningAds(
         message.from!.id,
@@ -707,6 +2318,35 @@ router.post("/telegram/webhook", async (req, res) => {
         { messageText: messageText ?? "" },
       )
     ) {
+      res.json({ ok: true });
+      return;
+    }
+    if (messageText === "🏦 Wallet") {
+      await showTelegramWallet(message.chat.id, message.from!.id);
+      res.json({ ok: true });
+      return;
+    }
+    if (messageText === "📥 Deposit") {
+      await sendTelegramMessage(message.chat.id, telegramDepositPrompt, {
+        replyMarkup: telegramDepositInlineKeyboard(),
+      });
+      res.json({ ok: true });
+      return;
+    }
+    if (messageText === "📤 Withdraw") {
+      await sendTelegramMessage(
+        message.chat.id,
+        "Withdrawals are not available in the Telegram wallet conversation yet.",
+        { replyMarkup: telegramWalletReplyKeyboard },
+      );
+      res.json({ ok: true });
+      return;
+    }
+    if (await handleTelegramPostAdWizardMessage(message, message.from!.id)) {
+      res.json({ ok: true });
+      return;
+    }
+    if (await handleTelegramSurfAdMessage(message)) {
       res.json({ ok: true });
       return;
     }
@@ -724,7 +2364,13 @@ router.post("/telegram/webhook", async (req, res) => {
           res.json({ ok: true });
           return;
         }
-        if (await handleTelegramAdvertiserWizard(message.chat.id, message.from!.id, messageText, requestId)) {
+        if (await handleTelegramAdvertiserWizard(
+          message.chat.id,
+          message.from!.id,
+          messageText,
+          requestId,
+          message.message_id,
+        )) {
           res.json({ ok: true });
           return;
         }
@@ -766,32 +2412,17 @@ router.post("/telegram/webhook", async (req, res) => {
       res.json({ ok: true });
       return;
     }
-    if (postAdEntry === "advertiser_setup") {
+    if (postAdEntry === "wizard") {
       if (message.chat.type !== "private") {
         await sendTelegramMessage(
           message.chat.id,
-          "Open FaucetX in a private chat with the bot to create a Post Ad campaign.",
+          "Open a private chat with this bot to create a Post Ad campaign.",
           { replyMarkup: replyKeyboard },
         );
         res.json({ ok: true });
         return;
       }
-      const miniAppUrl = new URL(await configuredMiniAppUrl());
-      miniAppUrl.searchParams.set("view", "post-ad");
-      await sendTelegramMessage(
-        message.chat.id,
-        "<b>📄 Create a Post Ad</b>\n\n<i>Set up a sponsored post campaign in FaucetX. Campaigns are funded from your existing advertising balance and remain hidden from users until approved.</i>",
-        {
-          replyMarkup: {
-            inline_keyboard: [[
-              {
-                text: "📝 Open Post Ad Setup",
-                web_app: { url: miniAppUrl.toString() },
-              },
-            ]],
-          },
-        },
-      );
+      await handleTelegramPostAdWizardMessage(message, message.from!.id);
       res.json({ ok: true });
       return;
     }
@@ -904,7 +2535,15 @@ router.post("/telegram/webhook", async (req, res) => {
     ) {
       const taskCallback = callback.data?.startsWith("t:") === true;
       const postAdCallback = callback.data?.startsWith("pa:") === true;
+      const postAdWizardCallback = callback.data?.startsWith("paw:") === true;
       const advertiserCallback = callback.data?.startsWith("adw:") === true;
+      const postAdWizardReference = postAdWizardCallback
+        ? logTelegramPostAdFailure(error, {
+          stage: "telegram_callback",
+          functionName: "handleTelegramPostAdWizardCallback",
+          telegramUserId: callback.from.id,
+        })
+        : null;
       const verifiedAdministrator = advertiserCallback
         ? await isVerifiedTelegramAdministrator(callback.from.id)
         : false;
@@ -929,12 +2568,16 @@ router.post("/telegram/webhook", async (req, res) => {
           ? telegramCampaignFailureMessage(diagnostic, true)
           : advertiserCallback
           ? "<b>⚠️ Campaign action unavailable</b>\n\n<i>We could not complete this campaign step. Use the latest prompt and try again.</i>"
+          : postAdWizardCallback && postAdWizardReference
+          ? telegramPostAdUnexpectedFailureMessage(postAdWizardReference)
           : taskCallback
           ? "Sorry, this task action could not be completed. Please try again."
           : postAdCallback
           ? "Sorry, this sponsored post action could not be completed. Please try again."
           : "Sorry, this request could not be completed. Please try again.",
-        taskCallback || postAdCallback || advertiserCallback ? {} : { replyMarkup: await inlineButtons() },
+        taskCallback || postAdCallback || postAdWizardCallback || advertiserCallback
+          ? {}
+          : { replyMarkup: await inlineButtons() },
       );
     } else if (update.message && isPrivateUserMessage(update.message)) {
       const messageText = update.message.text?.trim() ?? "";

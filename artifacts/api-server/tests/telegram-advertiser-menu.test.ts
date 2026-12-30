@@ -5,8 +5,10 @@ import {
   telegramMyAdsComingSoon,
   telegramMyAdsMenu,
 } from "../src/lib/telegram-advertiser-menu.ts";
-import { telegramBotUserReplyKeyboard } from "../src/lib/telegram-bot-admin-mode.ts";
-import { telegramBotEarningReplyKeyboard } from "../src/lib/telegram-task-bot.ts";
+import {
+  telegramBotEarningReplyKeyboard,
+  telegramBotUserReplyKeyboard,
+} from "../src/lib/telegram-bot-admin-mode.ts";
 
 test("Ads opens the advertiser welcome menu with New Ad and My Ads in one row", () => {
   const result = telegramAdvertiserMenu("📊 Ads");
@@ -20,6 +22,7 @@ test("Ads opens the advertiser welcome menu with New Ad and My Ads in one row", 
 test("View Post is only available after Start Earning", () => {
   assert.equal(telegramBotUserReplyKeyboard.keyboard.flat().includes("📃 View Post"), false);
   assert.ok(telegramBotEarningReplyKeyboard.keyboard.flat().includes("📃 View Post"));
+  assert.ok(telegramBotEarningReplyKeyboard.keyboard.flat().includes("🌐 Surf Websites"));
 });
 
 test("New Ad exposes all categories in the requested compact rows", () => {
@@ -65,7 +68,7 @@ test("Chats navigation explains Channel and Group campaign entry points", () => 
   }
 });
 
-test("Bot ad requests only a public link and unfinished categories remain coming soon", () => {
+test("Surf Ads are available while unrelated unfinished categories remain coming soon", () => {
   const bot = telegramAdvertiserMenu("🤖 New Bot Ad");
   assert.ok(bot);
   assert.match(bot.text, /<b>🤖 Telegram Bot Advertising<\/b>/);
@@ -80,8 +83,13 @@ test("Bot ad requests only a public link and unfinished categories remain coming
   assert.match(postAd.text, /pending review/);
   assert.ok(postAd.replyMarkup.keyboard.flat().includes("🔙 Back to New Ad"));
 
+  const surfAd = telegramAdvertiserMenu("💻 New Surf Ad");
+  assert.ok(surfAd);
+  assert.match(surfAd.text, /<b>💻 New Surf Ad<\/b>/);
+  assert.match(surfAd.text, /Iframe or New Tab/);
+  assert.match(surfAd.text, /administrator approval/);
+
   for (const [button, category] of [
-    ["💻 New Surf Ad", "Surf"],
     ["🎥 New Video Ad", "Video"],
     ["👨‍💻 New Micro Ad", "Micro"],
     ["🖼️ New Banner Ad", "Banner"],
