@@ -1096,9 +1096,10 @@ async function showReviewQueue(telegramId: number, chatId: number): Promise<void
 async function showSurfAdDiscoveryDiagnostics(telegramId: number, chatId: number): Promise<void> {
   const linked = await identityFor(telegramId);
   if (!linked) return;
+  const countryCode = await countryForUser(linked);
   const entries = await rpcArray(linked, "get_telegram_surf_ad_discovery_diagnostics", {
     p_telegram_user_id: telegramId,
-    p_country_code: null,
+    p_country_code: countryCode,
   });
   if (!entries.length) {
     await sendTelegramMessage(chatId, "No Surf Ad discovery eligibility failures were found.");

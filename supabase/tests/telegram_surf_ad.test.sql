@@ -512,6 +512,12 @@ BEGIN
      OR v_result->>'viewing_mode' <> 'iframe' THEN
     RAISE EXCEPTION 'Approved Surf Ad was not discoverable in its saved mode: %', v_result;
   END IF;
+  UPDATE public.telegram_surf_ad_visit_sessions
+  SET status = 'skipped'
+  WHERE id = (v_result->>'session_id')::uuid;
+  UPDATE public.telegram_surf_ad_browse_sessions
+  SET current_visit_session_id = NULL, updated_at = now()
+  WHERE profile_id = '00000000-0000-0000-0000-000000009981';
   UPDATE public.telegram_surf_ad_campaigns
   SET viewing_mode = 'new_tab'
   WHERE task_id = v_task_id;
