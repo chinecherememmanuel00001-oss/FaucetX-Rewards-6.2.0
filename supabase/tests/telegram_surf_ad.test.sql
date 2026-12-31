@@ -204,6 +204,27 @@ BEGIN
     RAISE EXCEPTION 'Surf Ad budget was reserved before administrator approval';
   END IF;
 
+  v_result := public.persist_server_verified_country(
+    '00000000-0000-0000-0000-000000009981', 'NG', 'vercel_ip_country'
+  );
+  IF v_result->>'country_code' <> 'NG' OR v_result->>'reused' <> 'false' THEN
+    RAISE EXCEPTION 'Server-validated country evidence was not persisted: %', v_result;
+  END IF;
+  v_result := public.persist_server_verified_country(
+    '00000000-0000-0000-0000-000000009981', 'US', 'vercel_ip_country'
+  );
+  IF v_result->>'country_code' <> 'NG'
+     OR v_result->>'reused' <> 'true'
+     OR (SELECT verified_country_code FROM public.profiles
+         WHERE id = '00000000-0000-0000-0000-000000009981') <> 'NG' THEN
+    RAISE EXCEPTION 'Existing verified country evidence was overwritten: %', v_result;
+  END IF;
+  UPDATE public.profiles
+  SET verified_country_code = NULL,
+      verified_country_source = NULL,
+      verified_country_at = NULL
+  WHERE id = '00000000-0000-0000-0000-000000009981';
+
   v_result := public.telegram_surf_ad_next(
     '00000000-0000-0000-0000-000000009981', 99881, 'US', repeat('b', 64)
   );
@@ -216,7 +237,8 @@ BEGIN
   IF v_result::text NOT LIKE '%awaiting_approval%'
      OR v_result::text NOT LIKE '%missing_start_time%'
      OR v_result::text NOT LIKE '%missing_pricing_snapshot%'
-     OR v_result::text NOT LIKE '%missing_budget_reservation%' THEN
+     OR v_result::text NOT LIKE '%missing_budget_reservation%'
+     OR v_result::text NOT LIKE '%earner_country_unknown%' THEN
     RAISE EXCEPTION 'Admin diagnostics omitted invalid Surf Ad reasons: %', v_result;
   END IF;
   v_result := public.restore_telegram_surf_ad_pending_approval(99882, v_public_campaign_id);
@@ -427,12 +449,101 @@ BEGIN
     RAISE EXCEPTION 'Specific-country Surf Ad ignored geography targeting';
   END IF;
 
+  UPDATE public.sponsored_tasks
+  SET country_targeting = ARRAY['NG']::text[]
+  WHERE id = v_task_id;
+  v_result := public.telegram_surf_ad_next(
+    '00000000-0000-0000-0000-000000009981', 99881, NULL, repeat('1', 64)
+  );
+  IF v_result->>'success' <> 'false'
+     OR v_result->>'reason' <> 'country_verification_required' THEN
+    RAISE EXCEPTION 'Unknown-country targeted Surf Ad did not request verification: %', v_result;
+  END IF;
+  UPDATE public.sponsored_tasks
+  SET country_targeting = ARRAY[]::text[]
+  WHERE id = v_task_id;
+  v_result := public.telegram_surf_ad_next(
+    '00000000-0000-0000-0000-000000009981', 99881, NULL, repeat('2', 64)
+  );
+  IF v_result->>'success' <> 'true' THEN
+    RAISE EXCEPTION 'Unknown-country earner could not discover an unrestricted Surf Ad: %', v_result;
+  END IF;
+  UPDATE public.telegram_surf_ad_visit_sessions
+  SET status = 'skipped'
+  WHERE id = (v_result->>'session_id')::uuid;
+  UPDATE public.telegram_surf_ad_browse_sessions
+  SET current_visit_session_id = NULL, updated_at = now()
+  WHERE profile_id = '00000000-0000-0000-0000-000000009981';
+  UPDATE public.sponsored_tasks
+  SET country_targeting = ARRAY['US', 'GB']::text[]
+  WHERE id = v_task_id;
+  UPDATE public.sponsored_tasks
+  SET country_targeting = ARRAY['NG']::text[]
+  WHERE id = v_task_id;
+  PERFORM public.persist_server_verified_country(
+    '00000000-0000-0000-0000-000000009981', 'NG', 'vercel_ip_country'
+  );
+  v_result := public.telegram_surf_ad_next(
+    '00000000-0000-0000-0000-000000009981', 99881, 'NG', repeat('3', 64)
+  );
+  IF v_result->>'success' <> 'true' THEN
+    RAISE EXCEPTION 'Verified Nigerian earner could not discover an NG Surf Ad: %', v_result;
+  END IF;
+  UPDATE public.telegram_surf_ad_visit_sessions
+  SET status = 'skipped'
+  WHERE id = (v_result->>'session_id')::uuid;
+  UPDATE public.telegram_surf_ad_browse_sessions
+  SET current_visit_session_id = NULL, updated_at = now()
+  WHERE profile_id = '00000000-0000-0000-0000-000000009981';
+  v_result := public.telegram_surf_ad_next(
+    '00000000-0000-0000-0000-000000009981', 99881, 'US', repeat('4', 64)
+  );
+  IF v_result->>'success' <> 'false' THEN
+    RAISE EXCEPTION 'Verified earner from another country could discover an NG Surf Ad';
+  END IF;
+  UPDATE public.sponsored_tasks
+  SET country_targeting = ARRAY['US', 'GB']::text[]
+  WHERE id = v_task_id;
+
   v_result := public.telegram_surf_ad_next(
     '00000000-0000-0000-0000-000000009981', 99881, 'US', v_token_hash
   );
   IF v_result->>'success' <> 'true'
      OR v_result->>'viewing_mode' <> 'iframe' THEN
     RAISE EXCEPTION 'Approved Surf Ad was not discoverable in its saved mode: %', v_result;
+  END IF;
+  UPDATE public.telegram_surf_ad_campaigns
+  SET viewing_mode = 'new_tab'
+  WHERE task_id = v_task_id;
+  UPDATE public.telegram_surf_ad_visit_sessions
+  SET status = 'skipped'
+  WHERE id = (v_result->>'session_id')::uuid;
+  UPDATE public.telegram_surf_ad_browse_sessions
+  SET current_visit_session_id = NULL, updated_at = now()
+  WHERE profile_id = '00000000-0000-0000-0000-000000009981';
+  v_token_hash := repeat('f', 64);
+  v_result := public.telegram_surf_ad_next(
+    '00000000-0000-0000-0000-000000009981', 99881, 'US', repeat('e', 64)
+  );
+  IF v_result->>'success' <> 'true'
+     OR v_result->>'viewing_mode' <> 'new_tab' THEN
+    RAISE EXCEPTION 'Approved New Tab Surf Ad was not discoverable: %', v_result;
+  END IF;
+  UPDATE public.telegram_surf_ad_campaigns
+  SET viewing_mode = 'iframe'
+  WHERE task_id = v_task_id;
+  UPDATE public.telegram_surf_ad_visit_sessions
+  SET status = 'skipped'
+  WHERE id = (v_result->>'session_id')::uuid;
+  UPDATE public.telegram_surf_ad_browse_sessions
+  SET current_visit_session_id = NULL, updated_at = now()
+  WHERE profile_id = '00000000-0000-0000-0000-000000009981';
+  v_result := public.telegram_surf_ad_next(
+    '00000000-0000-0000-0000-000000009981', 99881, 'US', v_token_hash
+  );
+  IF v_result->>'success' <> 'true'
+     OR v_result->>'viewing_mode' <> 'iframe' THEN
+    RAISE EXCEPTION 'Approved Iframe Surf Ad was not rediscoverable after New Tab check: %', v_result;
   END IF;
   v_session_id := (v_result->>'session_id')::uuid;
   IF (SELECT public_campaign_id FROM public.telegram_surf_ad_visit_sessions WHERE id = v_session_id)

@@ -4,6 +4,8 @@ import { getAdminClient } from "../lib/supabaseAdmin.js";
 import { logger } from "../lib/logger.js";
 import { normalizeSurfAdDestination } from "../lib/telegram-surf-ad-url.js";
 import { notifySurfAdCompletion } from "../lib/telegram-surf-ad-bot.js";
+import { verifyToken } from "../lib/supabaseAdmin.js";
+import { ISO_COUNTRY_CODES } from "../lib/iso-country-codes.js";
 
 const router: IRouter = Router();
 const TOKEN = /^[0-9a-f]{64}$/;
@@ -20,6 +22,37 @@ function tokenHash(token: string): string {
 function publicCampaignId(value: unknown): string | null {
   return typeof value === "string" && PUBLIC_CAMPAIGN_ID.test(value) ? value : null;
 }
+
+router.post("/surf-ad/country/verify", async (req: Request, res: Response) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  try {
+    const user = await verifyToken(req.headers.authorization);
+    const rawCountry = req.get("x-vercel-ip-country")?.trim().toUpperCase();
+    if (!rawCountry || !ISO_COUNTRY_CODES.has(rawCountry)) {
+      res.status(422).json({
+        success: false,
+        reason: "country_unavailable",
+        error: "Your country could not be verified from this connection.",
+      });
+      return;
+    }
+    const { data, error } = await getAdminClient().rpc("persist_server_verified_country", {
+      p_profile_id: user.id,
+      p_country_code: rawCountry,
+      p_source: "vercel_ip_country",
+    });
+    if (error) throw error;
+    res.json(data);
+  } catch (error) {
+    const status = error && typeof error === "object" && "status" in error &&
+      typeof error.status === "number" ? error.status : 500;
+    logger.warn({ err: error }, "Surf Ad country verification failed");
+    res.status(status).json({
+      success: false,
+      error: status === 401 ? "Authentication is required." : "Country verification failed.",
+    });
+  }
+});
 
 router.post("/surf-ad/visit/start", async (req: Request, res: Response) => {
   res.setHeader("Cache-Control", "private, no-store");

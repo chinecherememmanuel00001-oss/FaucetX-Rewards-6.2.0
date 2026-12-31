@@ -32,6 +32,7 @@ import { CryptoDepositScreen } from './screens/CryptoDepositScreen';
 import { FaucetPayDepositScreen } from './screens/FaucetPayDepositScreen';
 import { TelegramStarsDepositScreen } from './screens/TelegramStarsDepositScreen';
 import { SurfAdViewerScreen } from './screens/SurfAdViewerScreen';
+import { CountryVerificationScreen } from './screens/CountryVerificationScreen';
 import { surfAdPublicCampaignId } from './lib/surf-ad-route';
 
 const TonConnectDepositScreen = lazy(() =>
@@ -47,6 +48,7 @@ function AppContent() {
     if (requestedView === 'post-ad') return 'advertiser';
     if (requestedView === 'view-post') return 'view-post';
     if (requestedView === 'surf-ad') return 'surf-ad';
+    if (requestedView === 'surf-country-verification') return 'surf-country-verification';
     return 'home';
   });
 
@@ -240,6 +242,9 @@ function AppContent() {
             {view === 'tasks' && <EarnHomeScreen onNavigate={setView} />}
             {view === 'earn-tasks' && <TasksScreen onNavigate={setView} />}
             {view === 'view-post' && <ViewPostScreen onNavigate={setView} />}
+            {view === 'surf-country-verification' && (
+              <CountryVerificationScreen onVerified={() => setView('home')} />
+            )}
             {view === 'surveys' && <SurveysScreen onNavigate={setView} />}
             {view === 'games' && <ComingSoonScreen onNavigate={setView} title="Games" description="Play games and compete for FCX prizes across our gaming partners." icon={Gamepad2} iconColor="var(--color-brand-cyan)" />}
             {view === 'offerwalls' && <OfferwallMeNativeScreen category="offers" onNavigate={setView} />}

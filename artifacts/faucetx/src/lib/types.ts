@@ -8,6 +8,9 @@ export interface Profile {
   language_code: string;
   referral_code: string;
   referred_by: string | null;
+  verified_country_code: string | null;
+  verified_country_source: 'vercel_ip_country' | 'server_task_session' | null;
+  verified_country_at: string | null;
   wallet_balance: number;
   earned_balance: number;
   promotional_balance: number;
@@ -844,6 +847,7 @@ export type AppView =
   | 'earn-tasks'
   | 'view-post'
   | 'surf-ad'
+  | 'surf-country-verification'
   | 'surveys'
   | 'games'
   | 'offerwalls'

@@ -703,6 +703,19 @@ async function wizardCallback(callback: SurfCallback, parts: string[]): Promise<
 async function countryForUser(
   linked: Identity,
 ): Promise<string | null> {
+  const { data: profile, error: profileError } = await linked.admin
+    .from("profiles")
+    .select("verified_country_code,verified_country_source,verified_country_at")
+    .eq("id", linked.profileId)
+    .maybeSingle();
+  if (profileError) throw new Error("Unable to load verified geography.");
+  if (typeof profile?.verified_country_code === "string" &&
+      /^[A-Z]{2}$/.test(profile.verified_country_code) &&
+      (profile.verified_country_source === "vercel_ip_country" ||
+       profile.verified_country_source === "server_task_session") &&
+      typeof profile.verified_country_at === "string") {
+    return profile.verified_country_code;
+  }
   const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
   const { data, error } = await linked.admin.from("task_sessions")
     .select("country_code,verification_data,updated_at")
@@ -713,7 +726,19 @@ async function countryForUser(
   const country = (data ?? []).find((row) =>
     typeof row.country_code === "string" && /^[A-Z]{2}$/.test(row.country_code),
   )?.country_code;
-  return typeof country === "string" ? country : null;
+  if (typeof country !== "string") return null;
+  const { data: persisted, error: persistError } = await linked.admin.rpc(
+    "persist_server_verified_country",
+    {
+      p_profile_id: linked.profileId,
+      p_country_code: country,
+      p_source: "server_task_session",
+    },
+  );
+  if (persistError) throw new Error("Unable to persist verified geography.");
+  return typeof record(persisted).country_code === "string"
+    ? String(record(persisted).country_code)
+    : country;
 }
 
 function parseSurfTask(value: unknown): SurfTask | null {
@@ -765,6 +790,24 @@ async function sendNextSurfTask(
   });
   const task = parseSurfTask(result);
   if (result.success !== true || !task) {
+    if (result.reason === "country_verification_required") {
+      await sendTelegramMessage(
+        chatId,
+        "🌍 <b>Country verification required</b>\n\n" +
+          "Some Surf Ads are targeted to specific countries. Your country could not be verified yet, " +
+          "so those campaigns remain hidden. Open the secure verification page to verify your current connection " +
+          "and reuse it for later Surf Ad requests.",
+        {
+          replyMarkup: {
+            inline_keyboard: [[{
+              text: "🌍 Verify My Country",
+              web_app: { url: `${SURF_AD_APP_URL}/?view=surf-country-verification` },
+            }]],
+          },
+        },
+      );
+      return;
+    }
     await sendTelegramMessage(
       chatId,
       result.reason === "disabled"
