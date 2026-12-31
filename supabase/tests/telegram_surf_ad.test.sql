@@ -508,9 +508,19 @@ BEGIN
     RAISE EXCEPTION 'Completed Surf Ad was rediscovered for the same user';
   END IF;
 
+  v_result := public.create_telegram_surf_ad_deletion_confirmation(
+    '00000000-0000-0000-0000-000000009981', 99881, v_task_id,
+    (SELECT campaign_id FROM public.telegram_surf_ad_campaigns WHERE task_id = v_task_id),
+    'delete'
+  );
+  IF v_result->>'success' <> 'true' THEN
+    RAISE EXCEPTION 'Surf Ad deletion confirmation was not created';
+  END IF;
   v_result := public.manage_telegram_surf_ad(
     '00000000-0000-0000-0000-000000009981', 99881, v_task_id,
-    'delete', NULL, NULL, NULL
+    'delete', NULL, NULL, NULL,
+    (SELECT campaign_id FROM public.telegram_surf_ad_campaigns WHERE task_id = v_task_id),
+    (v_result->>'token')::uuid
   );
   IF (v_result->>'refunded_usd')::numeric <> 0.51
      OR (SELECT wallet_balance FROM public.advertisers

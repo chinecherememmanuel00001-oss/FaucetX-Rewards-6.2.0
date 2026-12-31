@@ -937,6 +937,7 @@ async function showMyAds(
   }
   for (const campaign of selected) {
     const taskId = String(campaign.task_id);
+    const campaignId = String(campaign.campaign_id);
     const status = String(campaign.status);
     const actions: Array<Array<Record<string, unknown>>> = [];
     if (status === "approved") {
@@ -950,8 +951,16 @@ async function showMyAds(
         { text: "💰 Fund", callback_data: `sfa:${taskId}:fund` },
       ]);
     }
-    if (status !== "deleted") {
-      actions.push([{ text: "🗑 Delete", callback_data: `sfa:${taskId}:delete` }]);
+    if (status === "pending_approval") {
+      actions.push([{
+        text: "❌ Cancel Pending Submission",
+        callback_data: `sfa:${taskId}:cancel_pending:${campaignId}`,
+      }]);
+    } else if (status !== "deleted") {
+      actions.push([{
+        text: "🗑 Delete",
+        callback_data: `sfa:${taskId}:delete:${campaignId}`,
+      }]);
     }
     await sendTelegramMessage(
       chatId,
@@ -1171,19 +1180,42 @@ async function adminPromptText(message: SurfMessage, linked: Identity): Promise<
 async function advertiserCallback(callback: SurfCallback, parts: string[]): Promise<void> {
   const taskId = parts[1] ?? "";
   const action = parts[2] ?? "";
+  const campaignId = parts[3] ?? "";
+  const confirmationToken = parts[4] ?? "";
   if (!UUID.test(taskId) || !callback.message) return;
+  if (["delete", "cancel_pending", "delete_yes", "cancel_pending_yes", "delete_no"]
+      .includes(action) && !UUID.test(campaignId)) return;
+  if (["delete_yes", "cancel_pending_yes"].includes(action) &&
+      !UUID.test(confirmationToken)) return;
   const linked = await advertiserIdentity(callback.from.id);
   if (!linked) {
     await sendTelegramMessage(callback.message.chat.id, "Link an active advertiser account before managing Surf Ads.");
     return;
   }
-  if (action === "delete") {
+  if (action === "delete" || action === "cancel_pending") {
+    const result = await rpc(linked, "create_telegram_surf_ad_deletion_confirmation", {
+      p_profile_id: linked.profileId,
+      p_telegram_user_id: callback.from.id,
+      p_task_id: taskId,
+      p_campaign_id: campaignId,
+      p_action: action,
+    });
+    if (result.success !== true || typeof result.token !== "string") {
+      throw new Error("Surf Ad deletion confirmation could not be created.");
+    }
+    const pending = action === "cancel_pending";
+    const confirmAction = pending ? "cancel_pending_yes" : "delete_yes";
     await sendTelegramMessage(
       callback.message.chat.id,
-      "<b>🗑 Delete this Surf Ad?</b>\n\n<i>Campaign delivery will stop. The eligible unused budget will be refunded once to Advertising Balance. Pending visits will no longer be eligible for a reward.</i>",
+      pending
+        ? "<b>❌ Cancel this pending submission?</b>\n\n<i>The campaign will not be submitted for approval or shown to earners. No funds have been reserved.</i>"
+        : "<b>🗑 Delete this Surf Ad?</b>\n\n<i>Campaign delivery will stop. The eligible unused budget will be refunded once to Advertising Balance. Pending visits will no longer be eligible for a reward.</i>",
       { replyMarkup: { inline_keyboard: [[
-        { text: "🗑 Confirm Delete", callback_data: `sfa:${taskId}:delete_yes` },
-        { text: "Cancel", callback_data: `sfa:${taskId}:delete_no` },
+        {
+          text: pending ? "❌ Confirm Cancellation" : "🗑 Confirm Delete",
+          callback_data: `sfa:${taskId}:${confirmAction}:${campaignId}:${result.token}`,
+        },
+        { text: "Keep Campaign", callback_data: `sfa:${taskId}:delete_no:${campaignId}` },
       ]] } },
     );
     return;
@@ -1235,7 +1267,8 @@ async function advertiserCallback(callback: SurfCallback, parts: string[]): Prom
     }
     return;
   }
-  if (action === "fund" || action === "pause" || action === "resume" || action === "delete_yes") {
+  if (action === "fund" || action === "pause" || action === "resume" ||
+      action === "delete_yes" || action === "cancel_pending_yes") {
     if (action === "fund") {
       const result = await rpc(linked, "create_telegram_surf_ad_action_prompt", {
         p_profile_id: linked.profileId,
@@ -1247,7 +1280,11 @@ async function advertiserCallback(callback: SurfCallback, parts: string[]): Prom
       void result;
       return;
     }
-    const manageAction = action === "delete_yes" ? "delete" : action;
+    const manageAction = action === "delete_yes"
+      ? "delete"
+      : action === "cancel_pending_yes"
+        ? "cancel_pending"
+        : action;
     const result = await rpc(linked, "manage_telegram_surf_ad", {
       p_profile_id: linked.profileId,
       p_telegram_user_id: callback.from.id,
@@ -1256,10 +1293,14 @@ async function advertiserCallback(callback: SurfCallback, parts: string[]): Prom
       p_amount_usd: null,
       p_value: null,
       p_idempotency_key: null,
+      p_confirmation_campaign_id: campaignId,
+      p_confirmation_token: confirmationToken || null,
     });
     const confirmation = manageAction === "delete"
       ? `✅ Campaign deleted. Refunded $${amount(result.refunded_usd, 4)} USD to Advertising Balance.`
-      : manageAction === "pause" ? "Campaign paused." : "Campaign resumed.";
+      : manageAction === "cancel_pending"
+        ? "✅ Pending Surf Ad submission cancelled."
+        : manageAction === "pause" ? "Campaign paused." : "Campaign resumed.";
     await sendTelegramMessage(callback.message.chat.id, confirmation);
     await showMyAds(callback.message.chat.id, callback.from.id, taskId);
   }
