@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isIP } from "node:net";
 import { Router, type IRouter, type Request, type Response } from "express";
 import { getAdminClient } from "../lib/supabaseAdmin.js";
 import { logger } from "../lib/logger.js";
@@ -6,10 +7,18 @@ import { normalizeSurfAdDestination } from "../lib/telegram-surf-ad-url.js";
 import { notifySurfAdCompletion } from "../lib/telegram-surf-ad-bot.js";
 import { verifyToken } from "../lib/supabaseAdmin.js";
 import { ISO_COUNTRY_CODES } from "../lib/iso-country-codes.js";
+import { inspectIpQualityScore, surfAdVpnExclusionApplies } from "../lib/ip-quality-score.js";
 
 const router: IRouter = Router();
 const TOKEN = /^[0-9a-f]{64}$/;
 const PUBLIC_CAMPAIGN_ID = /^\d{9}$/;
+const activeIpqsSessions = new Set<string>();
+
+function trustedVisitorIp(req: Request): string | null {
+  const header = req.get("x-vercel-forwarded-for") ?? req.get("x-vercel-ip");
+  const candidate = header?.split(",")[0]?.trim() ?? "";
+  return candidate && isIP(candidate) > 0 ? candidate : null;
+}
 
 function requestToken(value: unknown): string | null {
   return typeof value === "string" && TOKEN.test(value) ? value : null;
@@ -65,6 +74,55 @@ router.post("/surf-ad/visit/start", async (req: Request, res: Response) => {
     return;
   }
   try {
+    const admin = getAdminClient();
+    const { data: campaign, error: campaignError } = await admin
+      .from("telegram_surf_ad_campaigns")
+      .select("vpn_exclusion_requested")
+      .eq("public_campaign_id", publicId)
+      .maybeSingle();
+    if (campaignError) throw campaignError;
+    if (surfAdVpnExclusionApplies(campaign?.vpn_exclusion_requested === true, mode)) {
+      const ip = trustedVisitorIp(req);
+      if (!ip) {
+        res.status(503).json({
+          success: false,
+          reason: "verification_unavailable",
+          error: "VPN/Proxy verification could not be completed. Please retry.",
+        });
+        return;
+      }
+      const sessionKey = `${publicId}:${tokenHash(token)}`;
+      if (activeIpqsSessions.has(sessionKey)) {
+        res.status(409).json({
+          success: false,
+          reason: "verification_in_progress",
+          error: "VPN/Proxy verification is already in progress.",
+        });
+        return;
+      }
+      activeIpqsSessions.add(sessionKey);
+      try {
+        const result = await inspectIpQualityScore(ip, req.get("user-agent") ?? "");
+        if (result.eligible === false && result.reason === "protected_connection") {
+          res.status(403).json({
+            success: false,
+            reason: "protected_connection",
+            error: "This campaign is unavailable from a VPN, proxy, or Tor connection.",
+          });
+          return;
+        }
+        if (result.eligible === false) {
+          res.status(503).json({
+            success: false,
+            reason: "verification_unavailable",
+            error: "VPN/Proxy verification could not be completed. Please retry.",
+          });
+          return;
+        }
+      } finally {
+        activeIpqsSessions.delete(sessionKey);
+      }
+    }
     const { data, error } = await getAdminClient().rpc("start_telegram_surf_ad_visit_by_public_id", {
       p_public_campaign_id: publicId,
       p_token_hash: tokenHash(token),

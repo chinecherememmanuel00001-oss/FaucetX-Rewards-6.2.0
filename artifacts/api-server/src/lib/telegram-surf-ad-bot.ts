@@ -270,7 +270,12 @@ async function loadPricing(admin: ReturnType<typeof getAdminClient>): Promise<Js
     )
     .eq("id", 1).maybeSingle();
   if (error || !data) throw new Error("Surf Ad settings are unavailable.");
-  return data as unknown as JsonRecord;
+  const pricing = data as unknown as JsonRecord;
+  pricing.vpn_exclusion_available = Boolean(
+    process.env["IPQS_API_KEY"] &&
+    pricing.surf_ad_vpn_detection_provider === "ipqs",
+  );
+  return pricing;
 }
 
 async function saveWizard(
@@ -300,6 +305,7 @@ async function saveWizard(
 }
 
 function stepText(wizard: Wizard, pricing: JsonRecord): string {
+  const vpnAvailable = pricing.vpn_exclusion_available === true;
   const prompts: Record<string, string> = {
     title: "<b>✏️ Campaign title</b>\n\n<i>Choose a clear name for your Surf Ad campaign.</i>\n\nEnter 3–80 characters.",
     description: "<b>📝 Website instructions</b>\n\n<i>Explain what users should do on the website. This is optional.</i>\n\nEnter up to 1,000 characters, or skip.",
@@ -309,7 +315,9 @@ function stepText(wizard: Wizard, pricing: JsonRecord): string {
     budget_usd: `<b>💳 Total campaign budget</b>\n\n<i>Enter a USD budget of at least $${formatSurfAdBudgetMinimum(pricing.surf_ad_minimum_budget_usd)}. Funds are reserved from Advertising Balance after approval.</i>`,
     geography: "<b>🌍 Target geography</b>\n\nChoose Worldwide or specify multiple ISO country codes.",
     countries: "<b>🌍 Specific countries</b>\n\nEnter 2-letter country codes separated by commas, for example <code>US,GB,NG</code>.",
-    vpn_exclusion: "<b>🛡 VPN/Proxy exclusion</b>\n\nVPN detection is currently unavailable because no private detection provider is configured. This campaign will not claim to exclude VPN/proxy users, and no surcharge is applied.",
+    vpn_exclusion: vpnAvailable
+      ? "<b>🛡 VPN/Proxy exclusion</b>\n\nEnable VPN/Proxy exclusion for this campaign. Confirmed VPN, proxy, and Tor connections will be blocked at viewer session start."
+      : "<b>🛡 VPN/Proxy exclusion</b>\n\nVPN detection is currently unavailable. This campaign will not claim to exclude VPN/proxy users, and no surcharge is applied.",
     completion_limit: "<b>🔢 Completion limit</b>\n\nEnter the maximum number of successful completions, or choose No Limit. The available budget also caps actual completions.",
     viewing_duration: "<b>⏱ User viewing time</b>\n\nChoose an administrator-configured duration. The server records when the authorized visit starts and enforces the minimum elapsed time.",
     end_date: "<b>📆 Campaign end date</b>\n\nEnter YYYY-MM-DD or choose No End Date.",
@@ -352,6 +360,12 @@ function stepKeyboard(wizard: Wizard, pricing: JsonRecord) {
     };
   }
   if (wizard.step === "vpn_exclusion") {
+    if (pricing.vpn_exclusion_available === true) {
+      return { inline_keyboard: [[
+        { text: "Enable VPN/Proxy exclusion", callback_data: callback("vpnapply") },
+        { text: "Continue (not applied)", callback_data: callback("vpnnone") },
+      ], [{ text: "🔙 Back", callback_data: callback("back") }]] };
+    }
     return { inline_keyboard: [[
       { text: "Continue (not applied)", callback_data: callback("vpnnone") },
     ], [{ text: "🔙 Back", callback_data: callback("back") }]] };
@@ -391,10 +405,14 @@ function reviewText(wizard: Wizard, pricing: JsonRecord): string {
   const geography = Array.isArray(draft.countries) && draft.countries.length
     ? Number(pricing.surf_ad_geography_surcharge_usd)
     : 0;
+  const vpn = draft.vpn_exclusion_requested === true
+    ? Number(pricing.surf_ad_vpn_exclusion_surcharge_usd)
+    : 0;
   const budget = Number(draft.budget_usd);
+  const costPerCompletion = cpc + geography + vpn;
   const limit = draft.max_completions == null
-    ? Math.floor(budget / (cpc + geography))
-    : Math.min(Number(draft.max_completions), Math.floor(budget / (cpc + geography)));
+    ? Math.floor(budget / costPerCompletion)
+    : Math.min(Number(draft.max_completions), Math.floor(budget / costPerCompletion));
   return "<b>🔎 Surf Ad campaign review</b>\n\n" +
     `<b>Title:</b> ${escapeHtml(draft.title)}\n` +
     `<b>Description:</b> ${escapeHtml(draft.description || "—")}\n` +
@@ -403,9 +421,10 @@ function reviewText(wizard: Wizard, pricing: JsonRecord): string {
     `<b>Reward CPC:</b> $${amount(cpc)} USD\n` +
     `<b>Platform charge:</b> $${amount(fee)} per completion\n` +
     `<b>Geography surcharge:</b> $${amount(geography)} per completion\n` +
-    `<b>Estimated advertiser cost per completion:</b> $${amount(cpc + geography)} USD\n` +
+    `<b>Estimated advertiser cost per completion:</b> $${amount(costPerCompletion)} USD\n` +
     `<b>Geography:</b> ${Array.isArray(draft.countries) && draft.countries.length ? escapeHtml(draft.countries.join(", ")) : "Worldwide"}\n` +
-    "<b>VPN/Proxy exclusion:</b> Unavailable; not applied\n" +
+    `<b>VPN/Proxy exclusion:</b> ${draft.vpn_exclusion_requested ? "Enabled" : "Not applied"}\n` +
+    `<b>VPN/Proxy surcharge:</b> $${amount(vpn)} USD per completion\n` +
     `<b>Completion limit:</b> ${draft.max_completions ?? "Budget-limited"}\n` +
     `<b>Viewing duration:</b> ${draft.viewing_duration_seconds ? `${draft.viewing_duration_seconds} seconds` : "No minimum"}\n` +
     `<b>End date:</b> ${draft.ends_at ? escapeHtml(String(draft.ends_at).slice(0, 10)) : "No end date"}\n` +
@@ -761,6 +780,13 @@ async function wizardCallback(callback: SurfCallback, parts: string[]): Promise<
   }
   if (action === "vpnnone" && wizard.step === "vpn_exclusion") {
     draft.vpn_exclusion_requested = false;
+    const updated = await saveWizard(linked, callback.from.id, wizard, "completion_limit", draft);
+    await sendWizard(callback.message.chat.id, updated, linked);
+    return;
+  }
+  if (action === "vpnapply" && wizard.step === "vpn_exclusion") {
+    draft.vpn_exclusion_requested = process.env["IPQS_API_KEY"] !== undefined &&
+      process.env["IPQS_API_KEY"].length > 0;
     const updated = await saveWizard(linked, callback.from.id, wizard, "completion_limit", draft);
     await sendWizard(callback.message.chat.id, updated, linked);
     return;
@@ -1251,12 +1277,15 @@ async function showAdminMenu(telegramId: number, chatId: number): Promise<void> 
   const settings = await rpc(linked, "get_telegram_surf_ad_admin_settings", {
     p_telegram_user_id: telegramId,
   });
+  const vpnAvailable = settings.vpn_detection_provider === "ipqs" &&
+    Boolean(process.env["IPQS_API_KEY"]);
   await sendTelegramMessage(
     chatId,
     "<b>🛠 Surf Ad administration</b>\n\nCampaign creation, review, management, and Surf settings are handled here in Telegram.\n\n" +
       `<b>Campaign availability:</b> ${settings.enabled ? "Enabled" : "Disabled"}\n` +
       "<b>Approval:</b> Required for every new campaign\n" +
-      `<b>VPN detection:</b> ${escapeHtml(settings.vpn_detection_provider)} — exclusion unavailable`,
+      `<b>VPN detection:</b> ${escapeHtml(settings.vpn_detection_provider)} — ` +
+      (vpnAvailable ? "exclusion available" : "exclusion unavailable"),
     {
       replyMarkup: {
         inline_keyboard: [
@@ -1292,7 +1321,7 @@ async function showReviewQueue(telegramId: number, chatId: number): Promise<void
         `<b>CPC:</b> $${amount(campaign.advertiser_cpc_usd)} USD\n` +
         `<b>Budget:</b> $${amount(campaign.budget_usd, 4)} USD\n` +
         `<b>Countries:</b> ${escapeHtml(Array.isArray(campaign.countries) && campaign.countries.length ? campaign.countries.join(", ") : "Worldwide")}\n` +
-        "<b>VPN exclusion:</b> Not available",
+        `<b>VPN exclusion:</b> ${campaign.vpn_exclusion_requested ? "Requested" : "Not applied"}`,
       {
         replyMarkup: {
           inline_keyboard: [[
@@ -1365,7 +1394,7 @@ async function showAdminSettings(telegramId: number, chatId: number): Promise<vo
     "<b>⚙️ Surf Ad settings</b>\n\n" +
       buttons.map(([label, , value]) => `<b>${label}:</b> ${escapeHtml(Array.isArray(value) ? value.join(", ") : value)}${label.includes("VPN") ? " (not applied)" : ""}`).join("\n") +
       `\n<b>VPN provider:</b> ${escapeHtml(settings.vpn_detection_provider)}\n` +
-      "<i>VPN exclusion remains unavailable until a private provider integration is implemented and enabled.</i>",
+      `<i>VPN exclusion is ${Boolean(process.env["IPQS_API_KEY"]) ? "configured" : "unavailable until IPQS_API_KEY is configured"}.</i>`,
     {
       replyMarkup: {
         inline_keyboard: [
