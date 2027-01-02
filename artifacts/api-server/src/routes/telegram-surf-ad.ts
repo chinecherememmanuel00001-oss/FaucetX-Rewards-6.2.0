@@ -129,7 +129,30 @@ router.post("/surf-ad/visit/complete", async (req: Request, res: Response) => {
     const result = data as Record<string, unknown>;
     if (result.success !== true) throw new Error("Surf Ad completion was not accepted.");
     const duplicate = result.duplicate === true;
-    if (!duplicate) {
+    if (duplicate) {
+      const { data: session, error: sessionError } = await getAdminClient()
+        .from("telegram_surf_ad_visit_sessions")
+        .select("id,task_id,profile_id,telegram_user_id")
+        .eq("public_campaign_id", publicId)
+        .eq("token_hash", tokenHash(token))
+        .maybeSingle();
+      if (!sessionError && session) {
+        const { data: completion, error: completionError } = await getAdminClient()
+          .from("task_completions")
+          .select("reward_amount")
+          .eq("task_id", session.task_id)
+          .eq("user_id", session.profile_id)
+          .maybeSingle();
+        if (!completionError && completion) {
+          await notifySurfAdCompletion(
+            String(session.profile_id),
+            Number(session.telegram_user_id),
+            String(session.id),
+            Number(completion.reward_amount),
+          );
+        }
+      }
+    } else {
       await notifySurfAdCompletion(
         String(result.profile_id),
         Number(result.telegram_user_id),

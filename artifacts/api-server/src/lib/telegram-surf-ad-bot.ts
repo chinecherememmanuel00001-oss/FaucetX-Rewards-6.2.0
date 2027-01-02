@@ -19,6 +19,12 @@ import {
   surfAdViewerUrl,
   surfTaskSuccessText,
 } from "./telegram-surf-ad-task.js";
+import {
+  surfAdDeleteCallback,
+  surfAdDeleteConfirmationCallback,
+  surfAdKeepCampaignCallback,
+  assertTelegramCallbackDataSize,
+} from "./telegram-surf-ad-callback.js";
 
 type JsonRecord = Record<string, unknown>;
 type SurfMessage = {
@@ -53,6 +59,11 @@ type SurfTask = {
   viewing_mode: "iframe" | "new_tab";
   viewing_duration_seconds: number;
   token_expires_at: string;
+};
+
+type SurfAdCampaignReference = {
+  taskId: string;
+  campaignId: string;
 };
 
 const NAVIGATION = new Set([
@@ -121,6 +132,95 @@ async function rpcArray(
   if (error) throw new Error(`Surf Ad ${name} failed: ${error.message}`);
   if (!Array.isArray(data)) throw new Error(`Surf Ad ${name} returned invalid data.`);
   return data;
+}
+
+async function campaignReferenceForAdvertiser(
+  linked: Identity,
+  publicCampaignId: string,
+): Promise<SurfAdCampaignReference | null> {
+  if (!/^\d{9}$/.test(publicCampaignId)) return null;
+  const { data: advertiser, error: advertiserError } = await linked.admin
+    .from("advertisers")
+    .select("id")
+    .eq("user_id", linked.profileId)
+    .eq("status", "active")
+    .maybeSingle();
+  if (advertiserError) throw new Error("Unable to verify the advertiser account.");
+  if (!advertiser) return null;
+
+  const { data: campaign, error: campaignError } = await linked.admin
+    .from("telegram_surf_ad_campaigns")
+    .select("task_id,campaign_id")
+    .eq("public_campaign_id", publicCampaignId)
+    .eq("advertiser_id", advertiser.id)
+    .maybeSingle();
+  if (campaignError) throw new Error("Unable to verify the Surf Ad campaign.");
+  if (!campaign) return null;
+  return {
+    taskId: String(campaign.task_id),
+    campaignId: String(campaign.campaign_id),
+  };
+}
+
+async function publicCampaignIdForReference(
+  linked: Identity,
+  taskId: string,
+  campaignId: string,
+): Promise<string | null> {
+  const { data, error } = await linked.admin
+    .from("telegram_surf_ad_campaigns")
+    .select("public_campaign_id")
+    .eq("task_id", taskId)
+    .eq("campaign_id", campaignId)
+    .maybeSingle();
+  if (error) throw new Error("Unable to load the Surf Ad public campaign ID.");
+  const publicCampaignId = data?.public_campaign_id;
+  return typeof publicCampaignId === "string" && /^\d{9}$/.test(publicCampaignId)
+    ? publicCampaignId
+    : null;
+}
+
+async function notificationClaim(
+  linked: Identity,
+  visitSessionId: string,
+  kind: "success" | "next_task",
+): Promise<boolean> {
+  const result = await rpc(linked, "claim_telegram_surf_ad_completion_notification", {
+    p_visit_session_id: visitSessionId,
+    p_kind: kind,
+  });
+  return result.claimed === true;
+}
+
+async function releaseNotificationClaim(
+  linked: Identity,
+  visitSessionId: string,
+  kind: "success" | "next_task",
+): Promise<void> {
+  const column = kind === "success" ? "success_claimed_at" : "next_task_claimed_at";
+  const { error } = await linked.admin
+    .from("telegram_surf_ad_completion_notifications")
+    .update({ [column]: null })
+    .eq("visit_session_id", visitSessionId);
+  if (error) {
+    logger.error(
+      { err: error, visit_session_id: visitSessionId, kind },
+      "Unable to release Surf Ad completion notification claim",
+    );
+  }
+}
+
+async function completionNotificationState(
+  linked: Identity,
+  visitSessionId: string,
+): Promise<{ success_claimed_at: string | null; next_task_claimed_at: string | null } | null> {
+  const { data, error } = await linked.admin
+    .from("telegram_surf_ad_completion_notifications")
+    .select("success_claimed_at,next_task_claimed_at")
+    .eq("visit_session_id", visitSessionId)
+    .maybeSingle();
+  if (error) throw new Error(`Unable to load Surf Ad completion notification: ${error.message}`);
+  return data as { success_claimed_at: string | null; next_task_claimed_at: string | null } | null;
 }
 
 async function identityFor(telegramId: number): Promise<Identity | null> {
@@ -756,8 +856,8 @@ function parseSurfTask(value: unknown): SurfTask | null {
   return row as unknown as SurfTask;
 }
 
-async function sendSurfTaskCard(chatId: number, task: SurfTask, token: string): Promise<void> {
-  await sendTelegramMessage(
+async function sendSurfTaskCard(chatId: number, task: SurfTask, token: string): Promise<boolean> {
+  return sendTelegramMessage(
     chatId,
     `<b>🌐 ${escapeHtml(task.title)}</b>\n\n` +
       `${escapeHtml(task.description || "Visit the website and return to Telegram when you finish viewing.")}\n\n` +
@@ -779,19 +879,41 @@ async function sendNextSurfTask(
   linked: Identity,
   telegramId: number,
   chatId: number,
-): Promise<void> {
+): Promise<boolean> {
   const token = randomBytes(32).toString("hex");
   const tokenHash = createHash("sha256").update(token).digest("hex");
-  const result = await rpc(linked, "telegram_surf_ad_next", {
-    p_profile_id: linked.profileId,
-    p_telegram_user_id: telegramId,
-    p_country_code: await countryForUser(linked),
-    p_token_hash: tokenHash,
-  });
+  let result: JsonRecord;
+  try {
+    result = await rpc(linked, "telegram_surf_ad_next", {
+      p_profile_id: linked.profileId,
+      p_telegram_user_id: telegramId,
+      p_country_code: await countryForUser(linked),
+      p_token_hash: tokenHash,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "";
+    if (!message.includes("Complete, skip, or wait for the current Surf Ad visit")) throw error;
+    const resumed = await rpc(linked, "resume_telegram_surf_ad_browse", {
+      p_profile_id: linked.profileId,
+      p_telegram_user_id: telegramId,
+      p_token_hash: tokenHash,
+    });
+    if (resumed.has_current === true && resumed.active === false) {
+      const task = parseSurfTask(resumed);
+      return task ? sendSurfTaskCard(chatId, task, token) : false;
+    }
+    if (resumed.has_current === true) return false;
+    result = await rpc(linked, "telegram_surf_ad_next", {
+      p_profile_id: linked.profileId,
+      p_telegram_user_id: telegramId,
+      p_country_code: await countryForUser(linked),
+      p_token_hash: tokenHash,
+    });
+  }
   const task = parseSurfTask(result);
   if (result.success !== true || !task) {
     if (result.reason === "country_verification_required") {
-      await sendTelegramMessage(
+      return sendTelegramMessage(
         chatId,
         "🌍 <b>Country verification required</b>\n\n" +
           "Some Surf Ads are targeted to specific countries. Your country could not be verified yet, " +
@@ -806,17 +928,15 @@ async function sendNextSurfTask(
           },
         },
       );
-      return;
     }
-    await sendTelegramMessage(
+    return sendTelegramMessage(
       chatId,
       result.reason === "disabled"
         ? "🌐 Surf Websites is temporarily unavailable."
         : "🌐 No eligible Surf Ads are available right now. Please try again later.",
     );
-    return;
   }
-  await sendSurfTaskCard(chatId, task, token);
+  return sendSurfTaskCard(chatId, task, token);
 }
 
 async function startSurfBrowse(telegramId: number, chatId: number): Promise<void> {
@@ -866,10 +986,10 @@ async function surfEarningCallback(callback: SurfCallback, parts: string[]): Pro
   if (action === "report") {
     await sendTelegramMessage(callback.message.chat.id, "Choose a reason for reporting this Surf Ad:", {
       replyMarkup: { inline_keyboard: [
-        [{ text: "🚫 Broken Website", callback_data: `sfr:${sessionId}:broken_website` }],
-        [{ text: "⚠️ Misleading Content", callback_data: `sfr:${sessionId}:misleading_content` }],
-        [{ text: "🦠 Suspicious or Malicious Website", callback_data: `sfr:${sessionId}:suspicious_or_malicious` }],
-        [{ text: "🔞 Inappropriate Content", callback_data: `sfr:${sessionId}:inappropriate_content` }],
+        [{ text: "🚫 Broken Website", callback_data: `sfr:${sessionId}:broken` }],
+        [{ text: "⚠️ Misleading Content", callback_data: `sfr:${sessionId}:misleading` }],
+        [{ text: "🦠 Suspicious or Malicious Website", callback_data: `sfr:${sessionId}:malicious` }],
+        [{ text: "🔞 Inappropriate Content", callback_data: `sfr:${sessionId}:inappropriate` }],
         [{ text: "📝 Other", callback_data: `sfr:${sessionId}:other` }],
       ] },
     });
@@ -879,7 +999,14 @@ async function surfEarningCallback(callback: SurfCallback, parts: string[]): Pro
 async function submitSurfAdReport(callback: SurfCallback, parts: string[]): Promise<void> {
   if (!callback.message) return;
   const sessionId = parts[1] ?? "";
-  const reason = parts[2] ?? "";
+  const reasonCodes: Record<string, string> = {
+    broken: "broken_website",
+    misleading: "misleading_content",
+    malicious: "suspicious_or_malicious",
+    inappropriate: "inappropriate_content",
+    other: "other",
+  };
+  const reason = reasonCodes[parts[2] ?? ""] ?? "";
   if (!UUID.test(sessionId)) return;
   const linked = await identityFor(callback.from.id);
   if (!linked) return;
@@ -934,22 +1061,64 @@ export async function notifySurfAdCompletion(
 ): Promise<void> {
   const linked = await identityFor(telegramId);
   if (!linked || linked.profileId !== profileId) return;
-  const successClaim = await rpc(linked, "claim_telegram_surf_ad_completion_notification", {
-    p_visit_session_id: visitSessionId,
-    p_kind: "success",
-  });
-  if (successClaim.claimed !== true) return;
-  const sent = await sendTelegramMessage(
-    telegramId,
-    surfTaskSuccessText(rewardFcx),
-  );
-  if (!sent) return;
-  const nextClaim = await rpc(linked, "claim_telegram_surf_ad_completion_notification", {
-    p_visit_session_id: visitSessionId,
-    p_kind: "next_task",
-  });
-  if (nextClaim.claimed === true) {
-    await sendNextSurfTask(linked, telegramId, telegramId);
+  try {
+    const notification = await completionNotificationState(linked, visitSessionId);
+    if (!notification) {
+      logger.error(
+        { profile_id: profileId, telegram_id: telegramId, visit_session_id: visitSessionId },
+        "Surf Ad completion notification record is missing",
+      );
+      return;
+    }
+
+    if (notification.success_claimed_at === null) {
+      const claimed = await notificationClaim(linked, visitSessionId, "success");
+      if (!claimed) {
+        logger.warn(
+          { profile_id: profileId, telegram_id: telegramId, visit_session_id: visitSessionId },
+          "Surf Ad success notification could not be claimed",
+        );
+        return;
+      }
+      let sent = false;
+      try {
+        sent = await sendTelegramMessage(telegramId, surfTaskSuccessText(rewardFcx));
+      } catch (error) {
+        await releaseNotificationClaim(linked, visitSessionId, "success");
+        throw error;
+      }
+      if (!sent) {
+        await releaseNotificationClaim(linked, visitSessionId, "success");
+        logger.error(
+          { profile_id: profileId, telegram_id: telegramId, visit_session_id: visitSessionId },
+          "Telegram rejected the Surf Task Successful message; success claim released for retry",
+        );
+        return;
+      }
+    }
+
+    if (notification.next_task_claimed_at !== null) return;
+    const nextClaimed = await notificationClaim(linked, visitSessionId, "next_task");
+    if (!nextClaimed) return;
+    let nextSent = false;
+    try {
+      nextSent = await sendNextSurfTask(linked, telegramId, telegramId);
+    } catch (error) {
+      await releaseNotificationClaim(linked, visitSessionId, "next_task");
+      throw error;
+    }
+    if (!nextSent) {
+      await releaseNotificationClaim(linked, visitSessionId, "next_task");
+      logger.error(
+        { profile_id: profileId, telegram_id: telegramId, visit_session_id: visitSessionId },
+        "Automatic next Surf Ad delivery failed; next-task claim released for retry",
+      );
+    }
+  } catch (error) {
+    logger.error(
+      { err: error, profile_id: profileId, telegram_id: telegramId, visit_session_id: visitSessionId },
+      "Surf Ad completion notification delivery failed",
+    );
   }
 }
 
@@ -982,6 +1151,15 @@ async function showMyAds(
     const taskId = String(campaign.task_id);
     const campaignId = String(campaign.campaign_id);
     const status = String(campaign.status);
+    let publicCampaignId = "";
+    try {
+      publicCampaignId = await publicCampaignIdForReference(linked, taskId, campaignId) ?? "";
+    } catch (error) {
+      logger.error(
+        { err: error, task_id: taskId, campaign_id: campaignId, status },
+        "Unable to load public campaign ID for My Surf Ads",
+      );
+    }
     const actions: Array<Array<Record<string, unknown>>> = [];
     if (status === "approved") {
       actions.push([{ text: "⏸ Pause", callback_data: `sfa:${taskId}:pause` }]);
@@ -994,28 +1172,62 @@ async function showMyAds(
         { text: "💰 Fund", callback_data: `sfa:${taskId}:fund` },
       ]);
     }
-    if (status === "pending_approval") {
+    if (status === "pending_approval" && publicCampaignId) {
       actions.push([{
         text: "❌ Cancel Pending Submission",
-        callback_data: `sfa:${taskId}:cancel_pending:${campaignId}`,
+        callback_data: assertTelegramCallbackDataSize(
+          `sfa:p:${publicCampaignId}`,
+          `cancel pending ${publicCampaignId}`,
+        ),
       }]);
-    } else if (status !== "deleted") {
+    } else if (status !== "deleted" && publicCampaignId) {
       actions.push([{
         text: "🗑 Delete",
-        callback_data: `sfa:${taskId}:delete:${campaignId}`,
+        callback_data: assertTelegramCallbackDataSize(
+          surfAdDeleteCallback(publicCampaignId),
+          `delete ${publicCampaignId}`,
+        ),
       }]);
     }
-    await sendTelegramMessage(
-      chatId,
-      `<b>${escapeHtml(campaign.title)}</b>\n\n` +
-        `<b>Status:</b> ${escapeHtml(statusLabel(status))}\n` +
-        `<b>Mode:</b> ${campaign.viewing_mode === "iframe" ? "Iframe" : "New Tab"}\n` +
-        `<b>Completions:</b> ${escapeHtml(campaign.completed_count)}${campaign.max_completions ? ` / ${escapeHtml(campaign.max_completions)}` : ""}\n` +
-        `<b>Remaining budget:</b> $${amount(campaign.remaining_budget_usd, 4)} USD\n` +
-        `<b>Viewing time:</b> ${Number(campaign.viewing_duration_seconds) ? `${campaign.viewing_duration_seconds} seconds` : "No minimum"}\n` +
-        (campaign.rejection_reason ? `\n<b>Review note:</b> ${escapeHtml(campaign.rejection_reason)}` : ""),
-      { replyMarkup: { inline_keyboard: actions } },
-    );
+    try {
+      const sent = await sendTelegramMessage(
+        chatId,
+        `<b>${escapeHtml(campaign.title)}</b>\n\n` +
+          `<b>Status:</b> ${escapeHtml(statusLabel(status))}\n` +
+          `<b>Mode:</b> ${campaign.viewing_mode === "iframe" ? "Iframe" : "New Tab"}\n` +
+          `<b>Completions:</b> ${escapeHtml(campaign.completed_count)}${campaign.max_completions ? ` / ${escapeHtml(campaign.max_completions)}` : ""}\n` +
+          `<b>Remaining budget:</b> $${amount(campaign.remaining_budget_usd, 4)} USD\n` +
+          `<b>Viewing time:</b> ${Number(campaign.viewing_duration_seconds) ? `${campaign.viewing_duration_seconds} seconds` : "No minimum"}\n` +
+          (campaign.rejection_reason ? `\n<b>Review note:</b> ${escapeHtml(campaign.rejection_reason)}` : ""),
+        { replyMarkup: { inline_keyboard: actions } },
+      );
+      if (!sent) {
+        logger.error(
+          {
+            chat_id: chatId,
+            telegram_id: telegramId,
+            task_id: taskId,
+            campaign_id: campaignId,
+            public_campaign_id: publicCampaignId,
+            status,
+          },
+          "Telegram rejected a My Surf Ads campaign card",
+        );
+      }
+    } catch (error) {
+      logger.error(
+        {
+          err: error,
+          chat_id: chatId,
+          telegram_id: telegramId,
+          task_id: taskId,
+          campaign_id: campaignId,
+          public_campaign_id: publicCampaignId,
+          status,
+        },
+        "Unable to send a My Surf Ads campaign card",
+      );
+    }
   }
 }
 
@@ -1222,6 +1434,89 @@ async function adminPromptText(message: SurfMessage, linked: Identity): Promise<
 }
 
 async function advertiserCallback(callback: SurfCallback, parts: string[]): Promise<void> {
+  const compactAction = parts[1] ?? "";
+  const compactPublicCampaignId = parts[2] ?? "";
+  if (["d", "p", "c", "k"].includes(compactAction)) {
+    if (!callback.message || !/^\d{9}$/.test(compactPublicCampaignId)) return;
+    const linked = await advertiserIdentity(callback.from.id);
+    if (!linked) {
+      await sendTelegramMessage(callback.message.chat.id, "Link an active advertiser account before managing Surf Ads.");
+      return;
+    }
+    const reference = await campaignReferenceForAdvertiser(linked, compactPublicCampaignId);
+    if (!reference) {
+      await sendTelegramMessage(callback.message.chat.id, "This Surf Ad is no longer available to manage.");
+      return;
+    }
+    if (compactAction === "k") {
+      await sendTelegramMessage(callback.message.chat.id, "Campaign kept; no changes were made.");
+      return;
+    }
+    if (compactAction === "c") {
+      const compactConfirmationAction = parts[3] ?? "";
+      const confirmationToken = parts[4] ?? "";
+      if (!["d", "c"].includes(compactConfirmationAction) || !UUID.test(confirmationToken)) return;
+      const manageAction = compactConfirmationAction === "d" ? "delete" : "cancel_pending";
+      const result = await rpc(linked, "manage_telegram_surf_ad", {
+        p_profile_id: linked.profileId,
+        p_telegram_user_id: callback.from.id,
+        p_task_id: reference.taskId,
+        p_action: manageAction,
+        p_amount_usd: null,
+        p_value: null,
+        p_idempotency_key: null,
+        p_confirmation_campaign_id: reference.campaignId,
+        p_confirmation_token: confirmationToken,
+      });
+      const confirmation = manageAction === "delete"
+        ? `✅ Campaign deleted. Refunded $${amount(result.refunded_usd, 4)} USD to Advertising Balance.`
+        : "✅ Pending Surf Ad submission cancelled.";
+      await sendTelegramMessage(callback.message.chat.id, confirmation);
+      await showMyAds(callback.message.chat.id, callback.from.id, reference.taskId);
+      return;
+    }
+
+    const action = compactAction === "d" ? "delete" : "cancel_pending";
+    const result = await rpc(linked, "create_telegram_surf_ad_deletion_confirmation", {
+      p_profile_id: linked.profileId,
+      p_telegram_user_id: callback.from.id,
+      p_task_id: reference.taskId,
+      p_campaign_id: reference.campaignId,
+      p_action: action,
+    });
+    if (result.success !== true || typeof result.token !== "string") {
+      throw new Error("Surf Ad deletion confirmation could not be created.");
+    }
+    const pending = action === "cancel_pending";
+    await sendTelegramMessage(
+      callback.message.chat.id,
+      pending
+        ? "<b>❌ Cancel this pending submission?</b>\n\n<i>The campaign will not be submitted for approval or shown to earners. No funds have been reserved.</i>"
+        : "<b>🗑 Delete this Surf Ad?</b>\n\n<i>Campaign delivery will stop. The eligible unused budget will be refunded once to Advertising Balance. Pending visits will no longer be eligible for a reward.</i>",
+      { replyMarkup: { inline_keyboard: [[
+        {
+          text: pending ? "❌ Confirm Cancellation" : "🗑 Confirm Delete",
+          callback_data: assertTelegramCallbackDataSize(
+            surfAdDeleteConfirmationCallback(
+              compactPublicCampaignId,
+              pending ? "cancel_pending_yes" : "delete_yes",
+              result.token,
+            ),
+            "delete confirmation",
+          ),
+        },
+        {
+          text: "Keep Campaign",
+          callback_data: assertTelegramCallbackDataSize(
+            surfAdKeepCampaignCallback(compactPublicCampaignId),
+            "keep campaign",
+          ),
+        },
+      ]] } },
+    );
+    return;
+  }
+
   const taskId = parts[1] ?? "";
   const action = parts[2] ?? "";
   const campaignId = parts[3] ?? "";
@@ -1248,7 +1543,8 @@ async function advertiserCallback(callback: SurfCallback, parts: string[]): Prom
       throw new Error("Surf Ad deletion confirmation could not be created.");
     }
     const pending = action === "cancel_pending";
-    const confirmAction = pending ? "cancel_pending_yes" : "delete_yes";
+    const publicCampaignId = await publicCampaignIdForReference(linked, taskId, campaignId);
+    if (!publicCampaignId) throw new Error("Surf Ad public campaign ID is unavailable.");
     await sendTelegramMessage(
       callback.message.chat.id,
       pending
@@ -1257,9 +1553,19 @@ async function advertiserCallback(callback: SurfCallback, parts: string[]): Prom
       { replyMarkup: { inline_keyboard: [[
         {
           text: pending ? "❌ Confirm Cancellation" : "🗑 Confirm Delete",
-          callback_data: `sfa:${taskId}:${confirmAction}:${campaignId}:${result.token}`,
+          callback_data: assertTelegramCallbackDataSize(
+            surfAdDeleteConfirmationCallback(
+              publicCampaignId,
+              pending ? "cancel_pending_yes" : "delete_yes",
+              result.token,
+            ),
+            "delete confirmation",
+          ),
         },
-        { text: "Keep Campaign", callback_data: `sfa:${taskId}:delete_no:${campaignId}` },
+        { text: "Keep Campaign", callback_data: assertTelegramCallbackDataSize(
+          surfAdKeepCampaignCallback(publicCampaignId),
+          "keep campaign",
+        ) },
       ]] } },
     );
     return;
@@ -1273,7 +1579,7 @@ async function advertiserCallback(callback: SurfCallback, parts: string[]): Prom
       replyMarkup: { inline_keyboard: [
         [
           { text: "Title", callback_data: `sfa:${taskId}:prompt:edit_title` },
-          { text: "Description", callback_data: `sfa:${taskId}:prompt:edit_description` },
+          { text: "Description", callback_data: `sfa:${taskId}:prompt:edit_desc` },
         ],
         [
           { text: "Website URL", callback_data: `sfa:${taskId}:prompt:edit_url` },
@@ -1285,14 +1591,15 @@ async function advertiserCallback(callback: SurfCallback, parts: string[]): Prom
     return;
   }
   if (action === "prompt") {
+    const promptAction = parts[3] === "edit_desc" ? "edit_description" : (parts[3] ?? "");
     const result = await rpc(linked, "create_telegram_surf_ad_action_prompt", {
       p_profile_id: linked.profileId,
       p_telegram_user_id: callback.from.id,
       p_task_id: taskId,
-      p_action: parts[3] ?? "",
+      p_action: promptAction,
     });
     if (result.success !== true) throw new Error("Surf Ad edit prompt unavailable.");
-    if (parts[3] === "edit_mode") {
+    if (promptAction === "edit_mode") {
       await sendTelegramMessage(callback.message.chat.id, "Choose the new viewing mode.", {
         replyMarkup: { inline_keyboard: [[
           { text: "Iframe", callback_data: `sfm:${result.request_id}:iframe` },
@@ -1307,7 +1614,7 @@ async function advertiserCallback(callback: SurfCallback, parts: string[]): Prom
         edit_url: "Send a public HTTP or HTTPS website URL.",
         edit_duration: "Send an allowed viewing duration in seconds.",
       };
-      await sendTelegramMessage(callback.message.chat.id, `${prompts[parts[3] ?? ""] ?? "Send the new value"}\n\nUse /cancel to abandon.`);
+      await sendTelegramMessage(callback.message.chat.id, `${prompts[promptAction] ?? "Send the new value"}\n\nUse /cancel to abandon.`);
     }
     return;
   }

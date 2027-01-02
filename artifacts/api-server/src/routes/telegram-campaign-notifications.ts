@@ -8,6 +8,11 @@ import {
   telegramCampaignNotificationMessage,
   type TelegramCampaignNotification,
 } from "../lib/telegram-campaign-notification-worker.js";
+import { notifySurfAdCompletion } from "../lib/telegram-surf-ad-bot.js";
+import {
+  processTelegramSurfAdNotifications,
+  type SurfAdCompletionNotification,
+} from "../lib/telegram-surf-ad-notification-worker.js";
 
 const router = Router();
 
@@ -41,6 +46,28 @@ function parseNotification(value: unknown): TelegramCampaignNotification {
     telegram_id: row.telegram_id,
     payload: row.payload,
     attempts: row.attempts,
+  };
+}
+
+function parseSurfAdNotification(value: unknown): SurfAdCompletionNotification {
+  if (!isRecord(value)) throw new Error("Claimed Surf Ad notification has an invalid shape.");
+  const visitSessionId = value.visit_session_id;
+  const profileId = value.profile_id;
+  const telegramUserId = value.telegram_user_id;
+  const rewardFcx = value.reward_fcx;
+  if (
+    typeof visitSessionId !== "string" ||
+    typeof profileId !== "string" ||
+    (typeof telegramUserId !== "number" && typeof telegramUserId !== "string") ||
+    (typeof rewardFcx !== "number" && typeof rewardFcx !== "string")
+  ) {
+    throw new Error("Claimed Surf Ad notification has invalid fields.");
+  }
+  return {
+    visit_session_id: visitSessionId,
+    profile_id: profileId,
+    telegram_user_id: Number(telegramUserId),
+    reward_fcx: Number(rewardFcx),
   };
 }
 
@@ -89,7 +116,30 @@ router.get("/internal/telegram-campaign-notifications", async (req, res) => {
       },
       logError: (message, context) => logger.error(context, message),
     });
-    res.json(result);
+    const surfAdResult = await processTelegramSurfAdNotifications({
+      claim: async () => {
+        const { data, error } = await admin
+          .from("telegram_surf_ad_completion_notifications")
+          .select("visit_session_id,profile_id,telegram_user_id,reward_fcx")
+          .or("success_claimed_at.is.null,next_task_claimed_at.is.null")
+          .order("created_at", { ascending: true })
+          .limit(25);
+        if (error || !Array.isArray(data)) {
+          throw new Error(error?.message ?? "Unable to claim Surf Ad notifications.");
+        }
+        return data.map(parseSurfAdNotification);
+      },
+      deliver: async (notification) => {
+        await notifySurfAdCompletion(
+          notification.profile_id,
+          notification.telegram_user_id,
+          notification.visit_session_id,
+          notification.reward_fcx,
+        );
+      },
+      logError: (message, context) => logger.error(context, message),
+    });
+    res.json({ ...result, surf_ad: surfAdResult });
   } catch (error) {
     logger.error(
       { error: error instanceof Error ? error.message : "Unknown worker error" },
